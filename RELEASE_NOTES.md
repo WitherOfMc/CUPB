@@ -1,12 +1,10 @@
-## CUPB v1.3.0
+## CUPB v1.4.0
 
 ### New
-- **Compare day/batch re-runs:** choose 1 to 10 versions per image, then compare each with the current image and pick one.
-- **Remove something:** a new inpaint mode that fills the painted area from its surroundings before regenerating it.
-- Inpainting has its own "How many versions" setting.
-
-### Fixed
-- The inpaint editor could show an image that could not be painted on, or stay blank, when the image was picked while the section was closed. The section is now always visible.
+- **Change something:** turn the painted object into something else.
+- **Add something:** paint an empty spot and describe what should appear there.
+- **Inpaint Guide** tab with drawings of where to paint, examples and fixes for common problems.
+- The Windows app has its own icon.
 
 ### How to update
 Download the new `CUPB.exe` below and replace the old one in the same folder.

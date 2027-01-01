@@ -23,7 +23,7 @@ jobs:
         run: pip install -r requirements.txt pyinstaller
 
       - name: Build exe
-        run: pyinstaller --onefile --name CUPB --collect-all gradio --collect-all gradio_client app.py
+        run: pyinstaller --onefile --name CUPB --icon icon.ico --collect-all gradio --collect-all gradio_client app.py
 
       - name: Check that the exe starts
         shell: pwsh

@@ -1840,6 +1840,78 @@ def load_editor_from_state(selected_idx, history_list):
     yield from show_in_editor(history_list[selected_idx])
 
 
+INPAINT_MODES = ["Redo area", "Change something", "Add something", "Remove something"]
+# mode: (denoise, object box label or None, object example, prompt label, prompt example)
+INPAINT_MODE_UI = {
+    "Redo area": (0.55, None, "", "Region prompt (optional)",
+                  "e.g. detailed hands, five fingers — leave blank to use the prompt above"),
+    "Change something": (0.8, "What are you changing? (optional)", "e.g. table",
+                         "Change it into (required)", "e.g. wooden chair"),
+    "Add something": (0.9, None, "", "What should be added? (required)", "e.g. a cup of coffee"),
+    "Remove something": (0.85, "What are you removing? (optional, helps keep it away)", "e.g. chair",
+                         "What should be there instead? (optional)", "e.g. wooden floor, plain wall"),
+}
+
+
+def inpaint_guide_figure(kind, caption):
+    """Small drawing: a cup on a table, with the pink brush area for one mode."""
+    brush = 'stroke="#ec4899" stroke-opacity="0.6" stroke-linecap="round" stroke-linejoin="round" fill="none"'
+    table = '<path d="M30 118H210M52 118v42M188 118v42" stroke="#a16207" stroke-width="9" fill="none"/>'
+    cup = ('<path d="M88 72h40v40q-20 10 -40 0z" fill="#3b82f6"/>'
+           '<path d="M128 80q20 2 0 22" stroke="#3b82f6" stroke-width="6" fill="none"/>')
+    paint = {
+        "redo": f'<path d="M98 84l24 6l-24 10l26 6" stroke-width="16" {brush}/>',
+        "change": f'<path d="M96 76h32l-34 18h40l-40 18h34M134 84v16" stroke-width="22" {brush}/>',
+        "add": f'<path d="M152 80h30l-30 16h30l-30 14h30" stroke-width="20" {brush}/>',
+        "remove": f'<path d="M92 66h34l-42 20h60l-62 20h60l-52 16h42" stroke-width="24" {brush}/>',
+    }[kind]
+    return (f'<figure><svg viewBox="0 0 240 170" role="img" aria-label="{caption}">'
+            f'<rect width="240" height="170" rx="10" fill="#e5e7eb"/>{table}{cup}{paint}</svg>'
+            f'<figcaption>{caption}</figcaption></figure>')
+
+
+def inpaint_guide_html():
+    figures = "".join(inpaint_guide_figure(*f) for f in [
+        ("redo", "Redo: scribble over the part that looks wrong"),
+        ("change", "Change: cover the whole object, plus room for the new shape"),
+        ("add", "Add: paint an empty spot, as big as the new thing"),
+        ("remove", "Remove: cover all of it, with a margin and its shadow"),
+    ])
+    rows = "".join(f"<tr><td><b>{m}</b></td><td>{o}</td><td>{p}</td><td>{d}</td></tr>" for m, o, p, d in [
+        ("Redo area", "–", "<i>detailed hands, five fingers</i> (or leave blank)", "0.55"),
+        ("Change something", "<i>blue cup</i>", "<i>red teapot</i>", "0.8"),
+        ("Add something", "–", "<i>a slice of cake on a plate</i>", "0.9"),
+        ("Remove something", "<i>cup</i>", "<i>wooden table top</i> (or leave blank)", "0.85"),
+    ])
+    return f"""<div class="inpaint-guide">
+<h3>How to inpaint</h3>
+<ol>
+<li>Open <b>Overall History</b> and click an image. It appears in the inpaint editor on the right.</li>
+<li>Choose <b>What to do</b>.</li>
+<li>Paint over the area with your mouse. Hold the left button and drag.</li>
+<li>Type what the boxes ask for, choose how many versions, and click <b>Inpaint Painted Area</b>.</li>
+<li>Compare the versions with your current image, then use one or keep the existing one.</li>
+</ol>
+<h3>How to draw</h3>
+<div class="inpaint-guide-figures">{figures}</div>
+<ul>
+<li>Only the painted area changes. The paint colour does not matter, and you cannot draw shapes to be turned into art.</li>
+<li>Brush size: use the brush button in the top-right corner of the editor.</li>
+<li>Mistake: the ↺ button undoes the last stroke. <b>Reload Selected Image</b> clears all paint.</li>
+<li>A rough scribble is fine. With <b>Redo whole box around scribble</b> ticked, you only need to mark the corners.</li>
+</ul>
+<h3>Examples</h3>
+<table><tr><th>Mode</th><th>Object box</th><th>Prompt box</th><th>Denoise</th></tr>{rows}</table>
+<h3>If the result is not right</h3>
+<ul>
+<li><b>Hardly anything changed:</b> raise Denoise strength by 0.1.</li>
+<li><b>It does not fit the picture:</b> lower Denoise strength, or raise Surrounding context.</li>
+<li><b>Edges are visible:</b> raise Blend edge softness or paint a wider area.</li>
+<li><b>Traces of a removed object remain:</b> paint wider, including shadows and reflections.</li>
+</ul>
+</div>"""
+
+
 def inpaint_region_candidates(
     selected_idx, history_list, editor_value, region_prompt, current_prompt,
     denoise, context_px, grow_px, feather_px, use_bbox, count,
@@ -1848,6 +1920,7 @@ def inpaint_region_candidates(
     mode="Redo area", remove_what="", old_candidates=None, progress=gr.Progress()
 ):
     removing = mode == "Remove something"
+    describing = mode in ("Change something", "Add something")  # the prompt box is the new content
     hist_skip = tuple(gr.skip() for _ in range(7))
 
     def warn(msg):
@@ -1855,6 +1928,10 @@ def inpaint_region_candidates(
 
     if selected_idx is None or selected_idx >= len(history_list):
         yield warn("⚠️ Please select an image from the History first.")
+        return
+
+    if describing and not (region_prompt or "").strip():
+        yield warn("⚠️ Describe what should appear in the painted area first.")
         return
 
     entry = history_list[selected_idx]
@@ -1922,6 +1999,11 @@ def inpaint_region_candidates(
         positive += ", " + cleaned_triggers
     if embedding_string and embedding_string.strip():
         positive += ", " + embedding_string.strip()
+    if describing:
+        # The image's own prompt describes the old content, so only use the new description.
+        positive = ", ".join(x for x in [
+            region_prompt.strip().rstrip(","), cleaned_triggers, (embedding_string or "").strip()
+        ] if x)
     if removing:
         # The image's own prompt would draw the object again, so only describe what belongs there.
         positive = (region_prompt or "").strip() or "background, scenery"
@@ -1981,7 +2063,7 @@ def inpaint_region_candidates(
             base_workflow, image_name, mask_name, positive, lora_files, seed, float(denoise),
             server_address, step_prefix=prefix, progress_obj=progress,
             base_prog=k / count, chunk_prog=1.0 / count,
-            extra_negative=(remove_what or "").strip() if removing else ""
+            extra_negative=(remove_what or "").strip() if removing or mode == "Change something" else ""
         ):
             last_status = status
             if res is not None:
@@ -2391,6 +2473,17 @@ CUSTOM_CSS = """
     font-weight: 600 !important;
 }
 
+/* --- Inpaint guide --- */
+.inpaint-guide { max-width: 1000px; line-height: 1.6; }
+.inpaint-guide ol { list-style: decimal; padding-left: 22px; }
+.inpaint-guide ul { list-style: disc; padding-left: 22px; }
+.inpaint-guide h3 { margin: 18px 0 8px; font-weight: 700; }
+.inpaint-guide table { border-collapse: collapse; width: 100%; }
+.inpaint-guide th, .inpaint-guide td { border: 1px solid var(--border-color-primary, #444); padding: 6px 10px; text-align: left; }
+.inpaint-guide-figures { display: flex; flex-wrap: wrap; gap: 16px; }
+.inpaint-guide figure { width: 240px; margin: 0; }
+.inpaint-guide figcaption { font-size: 0.85rem; margin-top: 4px; }
+
 /* --- Date/time bars in the history library (the tile caption only carries the label) --- */
 .history-gallery .caption-label {
     display: none !important;
@@ -2755,6 +2848,9 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
 
             batch_gen_btn = gr.Button("Run Batch Process", variant="primary")
 
+        with gr.Tab("Inpaint Guide"):
+            gr.HTML(inpaint_guide_html())
+
         with gr.Tab("Overall History"):
             gr.Markdown("Select any image from your gallery strip to load it uncropped, examine its prompt, regenerate, or revert.")
             with gr.Row(equal_height=False, elem_classes=["history-row"]):
@@ -2893,7 +2989,7 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
                         )
                         inpaint_load_btn = gr.Button("📥 Reload Selected Image (clears painting)", size="sm")
                         inpaint_mode = gr.Radio(
-                            ["Redo area", "Remove something"], value="Redo area", label="What to do"
+                            INPAINT_MODES, value="Redo area", label="What to do"
                         )
                         inpaint_remove_what = gr.Textbox(
                             label="What are you removing? (optional, helps keep it away)",
@@ -2924,15 +3020,12 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
                         inpaint_btn = gr.Button("🖌️ Inpaint Painted Area", variant="primary")
 
                         def change_inpaint_mode(mode):
-                            removing = mode == "Remove something"
+                            denoise, object_label, object_example, prompt_label, prompt_example = INPAINT_MODE_UI[mode]
                             return (
-                                gr.update(visible=removing),
-                                gr.update(value=0.85 if removing else 0.55),
-                                gr.update(
-                                    label="What should be there instead? (optional)" if removing else "Region prompt (optional)",
-                                    placeholder="e.g. wooden floor, plain wall" if removing else
-                                    "e.g. detailed hands, five fingers, holding a cup — leave blank to use the prompt above",
-                                ),
+                                gr.update(visible=object_label is not None, value="",
+                                          label=object_label or "", placeholder=object_example),
+                                gr.update(value=denoise),
+                                gr.update(label=prompt_label, placeholder=prompt_example, value=""),
                             )
 
                         inpaint_mode.change(
