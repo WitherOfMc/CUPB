@@ -1,3 +1,12 @@
+import os
+import sys
+
+# No usage statistics sent from this app.
+os.environ.setdefault("GRADIO_ANALYTICS_ENABLED", "False")
+# As a .exe, keep workflow_api.json, history and images next to the program.
+if getattr(sys, "frozen", False):
+    os.chdir(os.path.dirname(sys.executable))
+
 import gradio as gr
 import json
 import urllib.request
@@ -6,7 +15,6 @@ import websocket  # pip install websocket-client
 import uuid
 import io
 import re
-import os
 import random
 import gc
 import zipfile
@@ -419,7 +427,7 @@ def prepend_quality_tags(current_text, quality_choice):
     return f"{prefix}, {current}"
 
 
-def replace_text_in_prompt(current_text, find_str, replace_str, case_sensitive):
+def replace_text_in_prompt(current_text, find_str, replace_str, case_sensitive, whole_word=False):
     if not current_text:
         return "", "⚠️ Prompt is currently empty."
     if not find_str:
@@ -427,12 +435,15 @@ def replace_text_in_prompt(current_text, find_str, replace_str, case_sensitive):
 
     flags = 0 if case_sensitive else re.IGNORECASE
     escaped_find = re.escape(find_str)
+    if whole_word:
+        # "table" must not match inside "vegetable" or "tablet".
+        escaped_find = rf"(?<!\w){escaped_find}(?!\w)"
     matches = len(re.findall(escaped_find, current_text, flags=flags))
 
     if matches == 0:
         return current_text, f"⚠️ '{find_str}' not found in the current prompt."
 
-    updated_text = re.sub(escaped_find, replace_str, current_text, flags=flags)
+    updated_text = re.sub(escaped_find, lambda _: replace_str, current_text, flags=flags)
     return updated_text, f"✅ Replaced {matches} occurrence(s) of '{find_str}'."
 
 
@@ -2301,6 +2312,23 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
         with gr.Tab("Batch Generation"):
             gr.Markdown("**Instructions:** Paste multiple prompts below. Supports labeled formats (e.g., `Greeting 1: <prompt>`) or regular prompts separated by blank lines.")
             batch_prompt_input = gr.Textbox(label="Multiple Prompts", lines=10, placeholder="First Message (Main Greeting):\nmasterpiece, ...\n\nAlternate Greeting 1:\nmasterpiece, ...")
+            with gr.Accordion("🔍 Replace a Word in All Prompts", open=False):
+                with gr.Row():
+                    batch_find_input = gr.Textbox(label="Find Word", placeholder="e.g. table", lines=1)
+                    batch_replace_input = gr.Textbox(label="Replace With", placeholder="e.g. chair", lines=1)
+                with gr.Row():
+                    batch_whole_word_check = gr.Checkbox(label="Whole Words Only", value=True)
+                    batch_case_check = gr.Checkbox(label="Case Sensitive", value=False)
+                    batch_replace_btn = gr.Button("🔄 Replace in Batch Prompts", variant="secondary")
+                batch_replace_status = gr.Textbox(label="Status", interactive=False, lines=1, elem_classes=["replace-status-text"])
+
+            batch_replace_btn.click(
+                fn=replace_text_in_prompt,
+                inputs=[batch_prompt_input, batch_find_input, batch_replace_input, batch_case_check, batch_whole_word_check],
+                outputs=[batch_prompt_input, batch_replace_status],
+                queue=False
+            )
+
             batch_gen_btn = gr.Button("Run Batch Process", variant="primary")
 
         with gr.Tab("Overall History"):
@@ -2823,4 +2851,4 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
     demo.load(_js=SHORTCUT_JS)
 
 if __name__ == "__main__":
-    demo.queue(concurrency_count=10).launch()
+    demo.queue(concurrency_count=10).launch(inbrowser=getattr(sys, "frozen", False))
