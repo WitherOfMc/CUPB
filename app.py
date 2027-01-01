@@ -64,6 +64,136 @@ def view_path(path):
         return path
 
 
+SETTINGS_FILE = os.path.join(HISTORY_DIR, "settings.json")
+BATCH_STATE_FILE = os.path.join(HISTORY_DIR, "batch_state.json")
+BACKUP_DIR = os.path.join(HISTORY_DIR, "backups")
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
+
+
+def read_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data):
+    """Write to a temp file first, so a crash can't leave half a file behind."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{uuid.uuid4().hex[:6]}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=4)
+    os.replace(tmp, path)
+
+
+# Last used settings. Filled from disk at start and kept current by the UI.
+CURRENT_SETTINGS = read_json(SETTINGS_FILE, {})
+
+
+def describe_meta(entry):
+    meta = entry.get("meta")
+    if not meta:
+        return "Seed and settings weren't recorded for this image (made with an older version)."
+    lines = [
+        f"KSampler seed: {meta.get('ks_seed')}   FaceDetailer seed: {meta.get('face_seed')}",
+        f"LoRAs: {meta.get('loras') or '-'}",
+        f"Triggers: {meta.get('triggers') or '-'}",
+        f"Embeddings: {meta.get('embedding') or '-'}",
+        f"Negative prompt: {meta.get('negative') or '-'}",
+        f"Resize to 33%: {'yes' if meta.get('resize') else 'no'}   Saved: {meta.get('save_mode')}",
+    ]
+    if meta.get("inpainted"):
+        lines.append("Inpainted afterwards: these values recreate the image from before inpainting.")
+    return "\n".join(lines)
+
+
+def safe_image_path(path):
+    """A relative image path inside the app folder, or None. Used for files from a backup."""
+    path = str(path or "").replace("\\", "/")
+    if not path or path.startswith("/") or ":" in path or ".." in path.split("/"):
+        return None
+    if not path.lower().endswith(IMAGE_EXTENSIONS):
+        return None
+    root = os.path.realpath(".")
+    return path if os.path.realpath(path).startswith(root + os.sep) else None
+
+
+def create_backup(include_images):
+    history = load_history()
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    zip_path = os.path.join(BACKUP_DIR, f"cupb_backup_{datetime.now():%Y%m%d_%H%M%S}.zip")
+    added, missing = set(), 0
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("history.json", json.dumps(history, indent=4))
+        z.writestr("settings.json", json.dumps(CURRENT_SETTINGS, indent=4))
+        for entry in history:
+            thumb = entry.get("thumb_path")
+            if thumb and os.path.exists(thumb):
+                z.write(thumb, "thumbs/" + os.path.basename(thumb))
+            for path in (entry.get("saved_paths") or []) if include_images else []:
+                safe = safe_image_path(path)
+                if not safe or not os.path.exists(safe):
+                    missing += 1
+                elif safe not in added:
+                    z.write(safe, "images/" + safe)
+                    added.add(safe)
+    note = f"✅ Backup made: {len(history)} history entries and {len(added)} full-size images."
+    if missing:
+        note += f" {missing} image files were missing or outside the app folder and are not included."
+    return zip_path, note
+
+
+def restore_backup(upload):
+    """Add what's in a backup. Nothing is deleted and existing files are not overwritten."""
+    if upload is None:
+        return "⚠️ Choose a backup .zip first."
+    try:
+        with zipfile.ZipFile(getattr(upload, "name", upload)) as z:
+            names = set(z.namelist())
+            incoming = json.loads(z.read("history.json"))
+            settings = json.loads(z.read("settings.json")) if "settings.json" in names else {}
+            if not isinstance(incoming, list) or not all(isinstance(e, dict) for e in incoming):
+                raise ValueError("history.json is not a history list")
+
+            def extract(member, target):
+                if member in names and not os.path.exists(target):
+                    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+                    with z.open(member) as src, open(target, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+
+            history = load_history()
+            if os.path.exists(HISTORY_FILE):
+                shutil.copy2(HISTORY_FILE, os.path.join(HISTORY_DIR, "history_before_restore.json"))
+            base = lambda p: str(p or "").replace("\\", "/").split("/")[-1]
+            known = {base(e.get("thumb_path")) for e in history}
+            added = 0
+            for entry in incoming:
+                name = base(entry.get("thumb_path"))
+                if not re.fullmatch(r"thumb_[\w-]+\.jpg", name):
+                    continue
+                paths = [p for p in map(safe_image_path, entry.get("saved_paths") or []) if p]
+                for path in paths:
+                    extract("images/" + path, path)
+                thumb = os.path.join(HISTORY_DIR, name)
+                extract("thumbs/" + name, thumb)
+                if name in known:
+                    continue
+                entry.update(thumb_path=thumb, saved_paths=paths,
+                             full_image_path=paths[-1] if paths else None)
+                history.append(entry)
+                known.add(name)
+                added += 1
+            history.sort(key=lambda e: entry_created(e) or 0, reverse=True)
+            save_history(history)
+            if isinstance(settings, dict) and settings:
+                CURRENT_SETTINGS.update(settings)
+                write_json(SETTINGS_FILE, CURRENT_SETTINGS)
+    except (OSError, KeyError, ValueError, TypeError, AttributeError, zipfile.BadZipFile) as e:
+        return f"⚠️ This backup could not be restored: {e}"
+    return f"✅ Restored: {added} history entries added, and your settings."
+
+
 def load_history():
     if not os.path.exists(HISTORY_FILE):
         return []
@@ -78,8 +208,7 @@ def load_history():
 def save_history(history_list):
     os.makedirs(HISTORY_DIR, exist_ok=True)
     try:
-        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-            json.dump(history_list, f, indent=4)
+        write_json(HISTORY_FILE, history_list)
     except Exception as e:
         print(f"[DEBUG] Failed to save history: {e}")
 
@@ -111,7 +240,8 @@ def create_and_save_thumbnail(img, prompt, title="", saved_paths=None):
         "prompt": prompt,
         "saved_paths": saved_paths or [],
         "full_image_path": full_image_path,
-        "created": time.time()
+        "created": time.time(),
+        "meta": img.info.get("cupb_meta")
     }
 
 
@@ -146,6 +276,10 @@ def keep_group(new_entry, old_entry):
     for key in ("created", "batch_id"):
         if old_entry.get(key):
             new_entry[key] = old_entry[key]
+    if new_entry.get("meta"):
+        new_entry["prev_meta"] = old_entry.get("meta")
+    else:
+        new_entry["meta"], new_entry["prev_meta"] = old_entry.get("meta"), old_entry.get("prev_meta")
     return new_entry
 
 
@@ -613,6 +747,16 @@ def run_comfy_generation(
     if "115" in workflow and "inputs" in workflow["115"]:
         workflow["115"]["inputs"]["string_2"] = ""
 
+    negative = str(CURRENT_SETTINGS.get("negative") or "").strip()
+    if negative:
+        inputs = workflow.get("7", {}).get("inputs", {})
+        if "text" not in inputs:
+            err = "Error: the negative prompt needs node '7' with a text input in the workflow. Clear the box to generate without it."
+            yield None, None, err, []
+            return
+        existing = inputs["text"]
+        inputs["text"] = f"{existing}, {negative}" if isinstance(existing, str) and existing.strip() else negative
+
     lora_files = []
     for item in [l.strip() for l in (lora_string or "").split(",") if l.strip()]:
         clean_name = re.sub(r'\.(safetensors|pt|ckpt)$', '', item, flags=re.IGNORECASE)
@@ -768,6 +912,15 @@ def run_comfy_generation(
             if p_det:
                 saved_files.append(p_det)
 
+    meta = {
+        "ks_seed": ksampler_seed, "face_seed": face_seed, "loras": lora_string or "",
+        "triggers": lora_triggers or "", "embedding": embedding_string or "",
+        "negative": negative, "resize": bool(resize_image), "save_mode": save_mode,
+    }
+    for result in (image_base, image_detailed):
+        if result is not None:
+            result.info["cupb_meta"] = meta
+
     status = "Success! Generation complete." if (image_base or image_detailed) else "Finished, but missing image outputs."
     print(f"[DEBUG COMFY ENGINE] Finished job with status: '{status}'")
     print("=" * 60 + "\n")
@@ -850,9 +1003,9 @@ def generate_batch(
     ksampler_seed_val, ksampler_seed_control,
     face_seed_val, face_seed_control,
     character_name, base_url, start_number_val,
-    history_list, progress=gr.Progress()
+    history_list, progress=gr.Progress(), resume=None
 ):
-    parsed_items = parse_prompts_input(prompts_text)
+    parsed_items = resume["items"] if resume else parse_prompts_input(prompts_text)
     try:
         start_number = int(start_number_val) if start_number_val is not None else 1
     except (TypeError, ValueError):
@@ -875,9 +1028,24 @@ def generate_batch(
     latest_results = []
     all_batch_saved_paths = []
     batch_id = uuid.uuid4().hex
+    finished = set()
 
     current_ksampler_seed = resolve_seed(ksampler_seed_val)
     current_face_seed = resolve_seed(face_seed_val)
+    if resume:
+        batch_id = resume["batch_id"]
+        finished = set(resume["finished"])
+        all_batch_saved_paths = list(resume["saved_paths"])
+
+    state = {
+        "batch_id": batch_id, "items": [list(x) for x in parsed_items], "finished": sorted(finished),
+        "saved_paths": all_batch_saved_paths,
+        "args": [server_address, workflow_file, prompt_node_id, embedding_string, lora_string,
+                 lora_triggers, resize_checkbox, save_mode_radio, batch_prefix_input,
+                 custom_filename_input, current_ksampler_seed, ksampler_seed_control,
+                 current_face_seed, face_seed_control, character_name, base_url, start_number],
+    }
+    write_json(BATCH_STATE_FILE, state)
 
     yield (
         None, None, f"Initializing Batch of {total} prompts...",
@@ -887,6 +1055,9 @@ def generate_batch(
     )
 
     for i, (title, prompt) in enumerate(parsed_items):
+        if i in finished:
+            continue
+        last_base = last_det = None  # never reuse the previous prompt's image for a failed one
         step_prefix = f"[Batch {i+1}/{total}] "
         base_prog = i / total
         chunk_prog = 1 / total
@@ -930,6 +1101,9 @@ def generate_batch(
                 current_history.insert(0, new_entry)
                 save_history(current_history)
 
+        if best_img and str(status).startswith("Success"):
+            finished.add(i)
+
         yield (
             last_base, last_det, f"Finished {i+1} out of {total} prompts.",
             current_history, format_history_for_gallery(current_history),
@@ -946,6 +1120,10 @@ def generate_batch(
             current_ksampler_seed = random.randint(1, 1125899906842624)
         if current_face_seed == -1:
             current_face_seed = random.randint(1, 1125899906842624)
+
+        state.update(finished=sorted(finished), saved_paths=all_batch_saved_paths)
+        state["args"][10], state["args"][12] = current_ksampler_seed, current_face_seed
+        write_json(BATCH_STATE_FILE, state)
 
         gc.collect()
 
@@ -968,15 +1146,33 @@ def generate_batch(
     )
     save_batch_url_list(url_text)
 
-    progress(1.0, desc="🎉 Batch complete!")
+    failed = total - len(finished)
+    if failed:
+        summary = f"⚠️ {len(finished)} of {total} prompts generated, {failed} failed ({status}). Click 'Resume Batch' to retry them."
+    else:
+        summary = f"🎉 Batch complete! Generated all {total} prompts."
+        if os.path.exists(BATCH_STATE_FILE):
+            os.remove(BATCH_STATE_FILE)
+
+    progress(1.0, desc=summary)
     yield (
-        last_base, last_det, f"🎉 Batch complete! Generated all {total} prompts.",
+        last_base, last_det, summary,
         current_history, format_history_for_gallery(current_history),
         gr.update(visible=True), latest_results,
         [(item[0], "") for item in latest_results],
         final_ksampler_seed, final_face_seed, url_text,
         all_batch_saved_paths
     )
+
+
+def resume_batch(history_list, progress=gr.Progress()):
+    """Continue the last batch that didn't finish, with the settings it was started with."""
+    state = read_json(BATCH_STATE_FILE, None)
+    if not state:
+        yield (None, None, "Nothing to resume: the last batch finished.", gr.skip(), gr.skip(),
+               gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip())
+        return
+    yield from generate_batch("", *state["args"], history_list, progress=progress, resume=state)
 
 
 # --- RE-RUN & REVERT LOGIC ---
@@ -1300,6 +1496,7 @@ def rerun_candidates_core(
                 "thumb": thumb_path,
                 "ks_seed": ks_seed,
                 "face_seed": face_seed,
+                "meta": best_img.info.get("cupb_meta"),
             })
             yield (
                 (cand_base, cand_det, f"{prefix}Done — {len(batch['items'])} of {count} ready.") + hist_skip +
@@ -1408,6 +1605,7 @@ def apply_selected_candidate(cand_idx, batch, history_list):
         print(f"[DEBUG ERROR] Could not open applied image: {e}")
 
     if chosen_img:
+        chosen_img.info["cupb_meta"] = item.get("meta")
         old_thumb = entry.get("thumb_path")
         if old_thumb and os.path.exists(old_thumb):
             try:
@@ -1419,6 +1617,8 @@ def apply_selected_candidate(cand_idx, batch, history_list):
         )
         if updated_entry:
             current_history[idx] = keep_group(updated_entry, entry)
+            if batch.get("mode") == "inpaint" and entry.get("meta"):
+                updated_entry["meta"] = dict(entry["meta"], inpainted=True)
             save_history(current_history)
 
     discarded = len(batch["items"]) - 1
@@ -1583,6 +1783,8 @@ def revert_previous_image(selected_idx, history_list):
 
         new_thumb = create_and_save_thumbnail(reverted_img, entry.get("prompt", ""), entry.get("title", ""), saved_paths)
         current_history[selected_idx] = keep_group(new_thumb, entry)
+        # The two versions swap places, so their settings do too.
+        new_thumb["meta"], new_thumb["prev_meta"] = entry.get("prev_meta"), entry.get("meta")
         save_history(current_history)
         reverted_path = saved_paths[-1] if saved_paths else new_thumb.get("thumb_path")
 
@@ -1697,6 +1899,8 @@ def build_inpaint_workflow(base_workflow, image_name, mask_name, positive_text, 
     clip_skip = base_workflow.get("19", {}).get("inputs", {}).get("stop_at_clip_layer", -2)
     neg_text = base_workflow.get("7", {}).get("inputs", {}).get("text", "worst quality, low quality")
     ks = base_workflow.get("98", {}).get("inputs", {})
+    user_negative = str(CURRENT_SETTINGS.get("negative") or "").strip()
+    extra_negative = ", ".join(x for x in (extra_negative, user_negative) if x)
     if extra_negative:
         neg_text = f"{extra_negative}, {neg_text if isinstance(neg_text, str) else 'worst quality, low quality'}"
 
@@ -2208,7 +2412,8 @@ def rerun_group(
             if str(status).startswith("Success") and any(os.path.exists(p) for p in paths):
                 thumb = save_candidate_thumbnail(det or base, cand_dir, k + 1)
                 batch["items"].append({"index": k + 1, "paths": paths, "thumb": thumb,
-                                       "ks_seed": ks_seed, "face_seed": face_seed})
+                                       "ks_seed": ks_seed, "face_seed": face_seed,
+                                       "meta": (det or base).info.get("cupb_meta")})
             else:
                 problem = status
                 if str(status).startswith("Error"):
@@ -2776,6 +2981,10 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
             lora_input = gr.Textbox(value="", label="LoRA Filenames (Comma separated)", placeholder="e.g. lora1.safetensors", scale=1)
             lora_triggers_input = gr.Textbox(value="", label="All LoRA Triggers", placeholder="e.g. jirai kei, shirt, red eyes", scale=2)
             embedding_input = gr.Textbox(value="embedding:lazypos,", label="Embeddings", scale=1)
+        negative_input = gr.Textbox(
+            label="Negative Prompt (what you don't want)", placeholder="e.g. text, watermark, blurry", lines=2,
+            info="Added to the negative prompt in your workflow."
+        )
 
         gr.Markdown("### 📂 Output & Connection Settings")
         with gr.Row():
@@ -2801,6 +3010,16 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
                 server_addr_input = gr.Textbox(value="127.0.0.1:8188", label="Server Address")
                 workflow_file_input = gr.Textbox(value="workflow_api.json", label="Workflow File")
                 node_id_input = gr.Textbox(value="21", label="Prompt Node ID")
+
+    with gr.Accordion("💾 Backup & Restore", open=False):
+        gr.Markdown("A backup holds your history and settings. Your workflow file is not included.")
+        with gr.Row():
+            backup_images_check = gr.Checkbox(label="Include full-size images (larger file)", value=True)
+            backup_btn = gr.Button("📦 Make Backup")
+        backup_file = gr.File(label="Download backup", interactive=False)
+        restore_file = gr.File(label="Backup to restore (.zip)", file_types=[".zip"])
+        restore_btn = gr.Button("♻️ Restore This Backup")
+        backup_status = gr.Textbox(label="Status", interactive=False, lines=2)
 
     # --- Seed Controls ---
     gr.Markdown("### 🎲 Generation Seeds")
@@ -2847,6 +3066,9 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
             )
 
             batch_gen_btn = gr.Button("Run Batch Process", variant="primary")
+            batch_resume_btn = gr.Button("⏯️ Resume Stopped Batch")
+            gr.Markdown("Resume continues the last unfinished batch with its original settings. "
+                        "Running a new batch replaces it.")
 
         with gr.Tab("Inpaint Guide"):
             gr.HTML(inpaint_guide_html())
@@ -2906,6 +3128,8 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
                         elem_classes=["title-badge"],
                         placeholder=""
                     )
+                    selected_meta_view = gr.Textbox(label="Seed & Settings", interactive=False, lines=3, show_copy_button=True)
+                    use_meta_btn = gr.Button("🎯 Use These Seeds & Settings in Single Generation", size="sm")
                     selected_prompt_view = gr.Textbox(
                         label="Prompt (Editable) — Shortcut: \\ key to Re-run",
                         interactive=True,
@@ -3274,6 +3498,12 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
     batch_event.then(fn=clear_selection_after_generation, inputs=None,
                      outputs=selection_reset_outputs, queue=False)
 
+    resume_event = batch_resume_btn.click(
+        fn=resume_batch, inputs=[history_state], outputs=batch_outputs
+    )
+    resume_event.then(fn=clear_selection_after_generation, inputs=None,
+                      outputs=selection_reset_outputs, queue=False)
+
     # --- Reload history from disk, like restarting the app ---
     def reload_history():
         history = load_history()
@@ -3476,12 +3706,81 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
         fn=interrupt_comfy,
         inputs=[server_addr_input],
         outputs=[status_output],
-        cancels=[single_event, batch_event, rerun_same_event, rerun_diff_event, rerun_extra_lora_event, inpaint_event, group_rerun_event],
+        cancels=[single_event, batch_event, rerun_same_event, rerun_diff_event, rerun_extra_lora_event, inpaint_event, group_rerun_event, resume_event],
         queue=False
     )
 
     # Stopping a group re-run still shows the versions that were finished.
     stop_btn.click(**next_review)
+
+    # --- Seed & settings of the selected image ---
+    def show_meta(idx, history):
+        if idx is None or idx >= len(history):
+            return ""
+        return describe_meta(history[idx])
+
+    meta_args = dict(fn=show_meta, inputs=[selected_history_idx, history_state],
+                     outputs=[selected_meta_view], queue=False)
+    selected_file_path_view.change(**meta_args)
+    selected_prompt_view.change(**meta_args)
+    history_gallery.change(**meta_args)
+
+    def use_meta(idx, history):
+        skip = [gr.skip()] * 11
+        if idx is None or idx >= len(history):
+            return skip + ["⚠️ Select an image from the History first."]
+        entry = history[idx]
+        meta = entry.get("meta")
+        if not meta:
+            return skip + ["⚠️ " + describe_meta(entry)]
+        return [
+            entry.get("prompt", ""), meta.get("ks_seed"), "fixed", meta.get("face_seed"), "fixed",
+            meta.get("loras", ""), meta.get("triggers", ""), meta.get("embedding", ""),
+            meta.get("negative", ""), meta.get("resize", True), meta.get("save_mode"),
+            "✅ Loaded. Open Single Generation and click Generate. Seeds are now 'fixed'.",
+        ]
+
+    use_meta_btn.click(
+        fn=use_meta, inputs=[selected_history_idx, history_state],
+        outputs=[
+            single_prompt_input, ksampler_seed_input, ksampler_seed_control,
+            face_seed_input, face_seed_control, lora_input, lora_triggers_input,
+            embedding_input, negative_input, resize_checkbox, save_mode_radio, status_output
+        ]
+    )
+
+    # --- Remember settings between sessions ---
+    settings_components = {
+        "loras": lora_input, "triggers": lora_triggers_input, "embedding": embedding_input,
+        "negative": negative_input, "resize": resize_checkbox, "save_mode": save_mode_radio,
+        "batch_prefix": batch_prefix_input, "start_number": batch_start_number_input,
+        "filename": custom_filename_input, "character": character_name_input,
+        "base_url": base_url_input, "prompt_helper": enable_prompt_helper,
+        "server": server_addr_input, "workflow": workflow_file_input, "node_id": node_id_input,
+        "ks_seed": ksampler_seed_input, "ks_control": ksampler_seed_control,
+        "face_seed": face_seed_input, "face_control": face_seed_control,
+    }
+    setting_keys = list(settings_components)
+    setting_widgets = list(settings_components.values())
+
+    def save_settings(*values):
+        CURRENT_SETTINGS.update(zip(setting_keys, values))
+        write_json(SETTINGS_FILE, CURRENT_SETTINGS)
+
+    def restore_settings():
+        return [CURRENT_SETTINGS[k] if CURRENT_SETTINGS.get(k) is not None else gr.skip() for k in setting_keys]
+
+    demo.load(fn=restore_settings, inputs=None, outputs=setting_widgets, queue=False)
+    for widget in setting_widgets:
+        widget.change(fn=save_settings, inputs=setting_widgets, outputs=None, queue=False)
+
+    # --- Backup & restore ---
+    backup_btn.click(fn=create_backup, inputs=[backup_images_check], outputs=[backup_file, backup_status])
+    restore_btn.click(
+        fn=restore_backup, inputs=[restore_file], outputs=[backup_status]
+    ).then(
+        fn=restore_settings, inputs=None, outputs=setting_widgets
+    ).then(fn=reload_history, inputs=None, outputs=reload_outputs)
 
     # Attach shortcuts properly on Gradio 3.x UI initialization
     demo.load(_js=SHORTCUT_JS)
