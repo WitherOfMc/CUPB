@@ -2938,6 +2938,14 @@ CUSTOM_CSS = """
     overflow-y: auto !important;
     padding: 6px !important;
 }
+
+/* Keep the paint canvas laid out while its panel is closed */
+#inpaint_accordion > .label-wrap:not(.open) + div {
+    display: block !important;
+    visibility: hidden;
+    height: 0 !important;
+    overflow: hidden;
+}
 .portrait-gallery button.thumbnail-item {
     aspect-ratio: 832 / 1216 !important;
     border-radius: 8px !important;
