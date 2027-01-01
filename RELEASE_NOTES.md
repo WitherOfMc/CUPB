@@ -1,14 +1,7 @@
-## CUPB v1.1.0
-
-### New
-- **Date and time bars in the history:** each batch run has its own bar with its start time and image count. Other images are grouped per day.
-- **Reload History button:** reloads the history from disk without restarting the app. Refreshing the browser page now does this too.
+## CUPB v1.1.1
 
 ### Fixed
-- In v1.0.0, actions that refresh the history library, such as re-running an image, failed with an error. This is fixed by updating Gradio to 3.50.2.
-
-### Note
-- Images generated before this version are grouped per day, because batch runs were not recorded.
+- The inpaint editor could stay blank until the app was restarted, when an image was picked while the inpaint section was closed.
 
 ### How to update
-Download the new `CUPB.exe` below and replace the old one in the same folder. Your history and workflow stay where they are.
+Download the new `CUPB.exe` below and replace the old one in the same folder.

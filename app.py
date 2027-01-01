@@ -1743,16 +1743,26 @@ def run_inpaint_crop(
             pass
 
 
+def show_in_editor(entry):
+    """Clear the paint editor, then load the image. The editor only redraws when its value
+    changes, so sending the same image again without clearing would leave it empty."""
+    yield None
+    time.sleep(0.2)
+    yield resolve_entry_image_path(entry)
+
+
 def load_editor_from_select(evt: gr.SelectData, history_list):
     if not history_list or evt.index is None or evt.index >= len(history_list):
-        return gr.skip()
-    return resolve_entry_image_path(history_list[evt.index])
+        yield gr.skip()
+        return
+    yield from show_in_editor(history_list[evt.index])
 
 
 def load_editor_from_state(selected_idx, history_list):
     if selected_idx is None or selected_idx >= len(history_list):
-        return gr.skip()
-    return resolve_entry_image_path(history_list[selected_idx])
+        yield gr.skip()
+        return
+    yield from show_in_editor(history_list[selected_idx])
 
 
 def inpaint_region_candidates(
@@ -2166,6 +2176,29 @@ SHORTCUT_JS = """
     new MutationObserver(drawHistoryBars).observe(document.body, { childList: true, subtree: true, characterData: true });
     drawHistoryBars();
 
+    // ---------- Inpaint editor: redraw an image that was loaded while the editor was hidden ----------
+    const watched = new WeakSet();
+    const onShown = new IntersectionObserver(function(entries) {
+        entries.forEach(function(entry) {
+            if (!entry.isIntersecting) return;
+            setTimeout(function() {
+                // The 'drawing' canvas holds the picture. Blank means it never got drawn.
+                const canvas = entry.target.querySelector('canvas[key="drawing"]') ||
+                               entry.target.querySelectorAll('canvas')[2];
+                if (!canvas || !canvas.width || !canvas.height) return;
+                const pixel = canvas.getContext('2d').getImageData(canvas.width >> 1, canvas.height >> 1, 1, 1).data;
+                if (pixel[3] === 0) triggerBtn('inpaint_load_btn_id');
+            }, 600);
+        });
+    });
+    function watchInpaintEditor() {
+        document.querySelectorAll('.inpaint-editor').forEach(function(el) {
+            if (!watched.has(el)) { watched.add(el); onShown.observe(el); }
+        });
+    }
+    new MutationObserver(watchInpaintEditor).observe(document.body, { childList: true, subtree: true });
+    watchInpaintEditor();
+
     // ---------- Candidate zoom / compare lightbox ----------
     function zoomSrc(id) {
         const img = document.querySelector('#' + id + ' img');
@@ -2563,7 +2596,7 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
                             source="upload", tool="sketch", type="pil", interactive=True,
                             height=950, elem_classes=["inpaint-editor"]
                         )
-                        inpaint_load_btn = gr.Button("📥 Reload Selected Image (clears painting)", size="sm")
+                        inpaint_load_btn = gr.Button("📥 Reload Selected Image (clears painting)", size="sm", elem_id="inpaint_load_btn_id")
                         inpaint_prompt = gr.Textbox(
                             label="Region prompt (optional)",
                             placeholder="e.g. detailed hands, five fingers, holding a cup — leave blank to use the prompt above",
@@ -2593,8 +2626,7 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
             history_gallery.select(
                 fn=load_editor_from_select,
                 inputs=[history_state],
-                outputs=[inpaint_editor],
-                queue=False
+                outputs=[inpaint_editor]
             )
 
             # --- CANDIDATE REVIEW PANEL (hidden until a multi-candidate re-run starts) ---
@@ -2828,7 +2860,10 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
     # --- Reload history from disk, like restarting the app ---
     def reload_history():
         history = load_history()
-        return (
+        # Empty the gallery first: it ignores a click on the tile it still thinks is selected.
+        yield (gr.skip(), gr.update(value=[]), None, None, "", "", "", None)
+        time.sleep(0.2)
+        yield (
             history,
             gr.update(value=format_history_for_gallery(history), selected_index=None),
             None,                   # selected_history_idx
@@ -2840,9 +2875,9 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
         selected_history_idx, selected_full_image_view, selected_file_path_view,
         selected_title_view, selected_prompt_view, inpaint_editor
     ]
-    history_reload_btn.click(fn=reload_history, inputs=None, outputs=reload_outputs, queue=False)
+    history_reload_btn.click(fn=reload_history, inputs=None, outputs=reload_outputs)
     # Also on page load, so a browser refresh doesn't show the history from app start.
-    demo.load(fn=reload_history, inputs=None, outputs=reload_outputs, queue=False)
+    demo.load(fn=reload_history, inputs=None, outputs=reload_outputs)
 
     candidate_outputs = [
         candidates_state, cand_gallery, cand_panel, cand_status,
@@ -2924,8 +2959,7 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
         # Refresh the inpaint editor so the next region edit starts from the updated image.
         fn=load_editor_from_state,
         inputs=[selected_history_idx, history_state],
-        outputs=[inpaint_editor],
-        queue=False
+        outputs=[inpaint_editor]
     )
 
     # --- Region inpaint events ---
@@ -2946,8 +2980,7 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
     inpaint_load_btn.click(
         fn=load_editor_from_state,
         inputs=[selected_history_idx, history_state],
-        outputs=[inpaint_editor],
-        queue=False
+        outputs=[inpaint_editor]
     )
 
     cand_zoom_btn.click(
