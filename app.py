@@ -757,6 +757,9 @@ def run_comfy_generation(
         existing = inputs["text"]
         inputs["text"] = f"{existing}, {negative}" if isinstance(existing, str) and existing.strip() else negative
 
+    sent_negative = workflow.get("7", {}).get("inputs", {}).get("text", "(no node 7 text found)")
+    print(f"[DEBUG COMFY ENGINE] Final Negative Prompt (Node 7):\n  -> {sent_negative}")
+
     lora_files = []
     for item in [l.strip() for l in (lora_string or "").split(",") if l.strip()]:
         clean_name = re.sub(r'\.(safetensors|pt|ckpt)$', '', item, flags=re.IGNORECASE)
