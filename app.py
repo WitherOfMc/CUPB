@@ -2433,6 +2433,44 @@ def inpaint_guide_figure(kind, caption):
             f'<figcaption>{caption}</figcaption></figure>')
 
 
+def inpaint_box_figure(marks, redone, caption):
+    """Drawing for box mode: pink = what you paint, dashed blue = what gets redone."""
+    cup = ('<path d="M95 60h44v52q-22 10 -44 0z" fill="#3b82f6"/>'
+           '<path d="M139 70q24 3 0 28" stroke="#3b82f6" stroke-width="7" fill="none"/>')
+    area = f'<g fill="#2563eb" fill-opacity="0.18" stroke="#1d4ed8" stroke-width="3" stroke-dasharray="7 5">{redone}</g>'
+    brush = f'<g stroke="#ec4899" stroke-width="12" stroke-linecap="round" stroke-linejoin="round" fill="none">{marks}</g>'
+    return (f'<figure><svg viewBox="0 0 240 170" role="img" aria-label="{caption}">'
+            f'<rect width="240" height="170" rx="10" fill="#e5e7eb"/>{cup}{area if redone else ""}{brush}</svg>'
+            f'<figcaption>{caption}</figcaption></figure>')
+
+
+def inpaint_box_html():
+    rect = '<rect x="84" y="50" width="90" height="74"/>'
+    two_dots = '<path d="M90 56h1M168 118h1"/>'
+    figures = "".join(inpaint_box_figure(*f) for f in [
+        (two_dots, "", "1. You paint: just two dots, at opposite corners"),
+        (two_dots, rect, "2. Box mode ON: everything inside the dashed box is redone, including the middle"),
+        (two_dots, '<circle cx="90" cy="56" r="8"/><circle cx="168" cy="118" r="8"/>',
+         "3. Box mode OFF: only the two dots are redone, so the cup stays"),
+        ('<path d="M30 40l14 8M196 134l14 8"/>', '<rect x="24" y="34" width="192" height="114"/>',
+         "Watch out: two marks far apart make ONE big box that includes everything between them"),
+    ])
+    return f"""<h3>Box mode (fill the rectangle around what I painted)</h3>
+<p><b>You do not have to draw a box.</b> With box mode on (the default), the app takes the highest, lowest,
+leftmost and rightmost points you painted, makes a rectangle from them, and redoes <b>everything inside it</b>.
+A scribble, two corner dots or a drawn outline all give the same result if they reach the same edges.</p>
+<div class="inpaint-guide-figures">{figures}</div>
+<p><b>Example: change a cup into a teapot.</b> Choose <b>Change something</b>, leave box mode on, put one dot
+above and left of the cup and one dot below and right of it (past the handle), type <i>blue cup</i> and
+<i>red teapot</i>, and click <b>Inpaint Painted Area</b>.</p>
+<ul>
+<li><b>Turn it on</b> for whole objects: quick, and nothing in the middle gets missed.</li>
+<li><b>Turn it off</b> when something next to or inside the shape must stay untouched, or to redo two separate
+spots. Then paint every part you want redone: drawing only an outline does <b>not</b> include the inside.</li>
+<li>The rectangle is made a little bigger by <b>Expand painted area</b>, and its edges are softened by <b>Blend edge softness</b>.</li>
+</ul>"""
+
+
 def inpaint_guide_html():
     figures = "".join(inpaint_guide_figure(*f) for f in [
         ("redo", "Redo: scribble over the part that looks wrong"),
@@ -2458,11 +2496,12 @@ def inpaint_guide_html():
 <h3>How to draw</h3>
 <div class="inpaint-guide-figures">{figures}</div>
 <ul>
-<li>Only the painted area changes. The paint colour does not matter, and you cannot draw shapes to be turned into art.</li>
+<li>The drawings above show where to paint. With box mode on, the whole rectangle around your paint changes (see below). The paint colour does not matter, and you cannot draw shapes to be turned into art.</li>
 <li>Brush size: use the brush button in the top-right corner of the editor.</li>
 <li>Mistake: the ↺ button undoes the last stroke. <b>Reload Selected Image</b> clears all paint.</li>
-<li>A rough scribble is fine. With <b>Redo whole box around scribble</b> ticked, you only need to mark the corners.</li>
+<li>A rough scribble is fine.</li>
 </ul>
+{inpaint_box_html()}
 <h3>Examples</h3>
 <table><tr><th>Mode</th><th>Object box</th><th>Prompt box</th><th>Denoise</th></tr>{rows}</table>
 <h3>If the result is not right</h3>
@@ -3658,7 +3697,8 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
                         with gr.Row():
                             inpaint_grow = gr.Slider(0, 64, value=8, step=2, label="Expand painted area (px)")
                             inpaint_feather = gr.Slider(0, 64, value=12, step=2, label="Edge blend (px)")
-                        inpaint_use_bbox = gr.Checkbox(label="Box mode (fill the rectangle around what I painted)", value=True)
+                        inpaint_use_bbox = gr.Checkbox(label="Box mode (fill the rectangle around what I painted)", value=True,
+                                                       info="On: paint two opposite corners and the whole rectangle is redone. Off: only the paint is redone. See Inpaint Guide.")
                         inpaint_btn = gr.Button("🖌️ Inpaint Painted Area", variant="primary")
 
                         def change_inpaint_mode(mode):
