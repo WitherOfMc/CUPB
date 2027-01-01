@@ -38,7 +38,21 @@ CANDIDATES_DIR = os.path.join(HISTORY_DIR, "candidates")
 MAX_CANDIDATES = 30
 
 # Candidate batches only live in memory for the current session, so anything left on disk is orphaned.
-shutil.rmtree(CANDIDATES_DIR, ignore_errors=True)
+def clear_old_candidates():
+    """Remove leftover candidate folders at start, except versions still waiting to be compared."""
+    try:
+        with open(os.path.join(HISTORY_DIR, "waiting_reviews.json"), encoding="utf-8") as f:
+            keep = {os.path.basename(r["dir"]) for r in json.load(f)}
+    except FileNotFoundError:
+        keep = set()
+    except (OSError, ValueError, KeyError, TypeError):
+        return  # unreadable list: better to keep everything
+    for name in os.listdir(CANDIDATES_DIR) if os.path.isdir(CANDIDATES_DIR) else []:
+        if name not in keep:
+            shutil.rmtree(os.path.join(CANDIDATES_DIR, name), ignore_errors=True)
+
+
+clear_old_candidates()
 
 # Regenerated/inpainted images are written over the SAME file path, so the browser keeps showing
 # its cached copy. Display copies get a name that changes whenever the file changes.
@@ -66,6 +80,7 @@ def view_path(path):
 
 SETTINGS_FILE = os.path.join(HISTORY_DIR, "settings.json")
 BATCH_STATE_FILE = os.path.join(HISTORY_DIR, "batch_state.json")
+REVIEW_FILE = os.path.join(HISTORY_DIR, "waiting_reviews.json")  # batch versions not yet compared
 BACKUP_DIR = os.path.join(HISTORY_DIR, "backups")
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
 
@@ -1040,7 +1055,9 @@ def generate_batch(
         finished = set(resume["finished"])
         all_batch_saved_paths = list(resume["saved_paths"])
 
+    versions = resume.get("versions", 1) if resume else int(CURRENT_SETTINGS.get("batch_versions") or 1)
     state = {
+        "versions": versions,
         "batch_id": batch_id, "items": [list(x) for x in parsed_items], "finished": sorted(finished),
         "saved_paths": all_batch_saved_paths,
         "args": [server_address, workflow_file, prompt_node_id, embedding_string, lora_string,
@@ -1076,7 +1093,7 @@ def generate_batch(
             resize_image=resize_checkbox, save_mode=save_mode_radio,
             save_folder=current_save_folder, custom_filename=custom_filename_input,
             progress_obj=progress, step_prefix=step_prefix,
-            base_prog=base_prog, chunk_prog=chunk_prog
+            base_prog=base_prog, chunk_prog=chunk_prog / versions
         ):
             if preview_base is not None:
                 last_base = preview_base
@@ -1106,6 +1123,22 @@ def generate_batch(
 
         if best_img and str(status).startswith("Success"):
             finished.add(i)
+            if versions > 1 and new_entry and saved_paths:
+                # Record this prompt as done first, so resuming never repeats version 1.
+                state.update(finished=sorted(finished), saved_paths=all_batch_saved_paths)
+                write_json(BATCH_STATE_FILE, state)
+                for extra_base, extra_det, extra_status in generate_extra_versions(
+                    new_entry, prompt, title, f"Prompt {i + 1} of {total}", versions,
+                    server_address, workflow_file, prompt_node_id,
+                    embedding_string, lora_string, lora_triggers, resize_checkbox, save_mode_radio,
+                    progress, step_prefix, base_prog, chunk_prog
+                ):
+                    yield (
+                        extra_base, extra_det, extra_status,
+                        gr.skip(), gr.skip(),
+                        gr.skip(), gr.skip(), gr.skip(),
+                        gr.skip(), gr.skip(), gr.skip(), gr.skip()
+                    )
 
         yield (
             last_base, last_det, f"Finished {i+1} out of {total} prompts.",
@@ -1156,6 +1189,8 @@ def generate_batch(
         summary = f"🎉 Batch complete! Generated all {total} prompts."
         if os.path.exists(BATCH_STATE_FILE):
             os.remove(BATCH_STATE_FILE)
+    if versions > 1 and waiting_reviews():
+        summary += " Open Overall History to compare the versions."
 
     progress(1.0, desc=summary)
     yield (
@@ -1166,6 +1201,76 @@ def generate_batch(
         final_ksampler_seed, final_face_seed, url_text,
         all_batch_saved_paths
     )
+
+
+def waiting_reviews():
+    """Batch versions still to be compared. Using or discarding a set deletes its folder."""
+    return [r for r in read_json(REVIEW_FILE, []) if os.path.isdir(r.get("dir", ""))]
+
+
+def store_review(review):
+    others = [r for r in waiting_reviews() if r["dir"] != review["dir"]]
+    write_json(REVIEW_FILE, others + [review])
+
+
+def show_waiting_reviews():
+    history = load_history()
+    queue = [r for r in waiting_reviews() if locate_history_index(history, r) is not None]
+    if not queue:
+        return candidate_reset_updates() + ([], "No versions are waiting to be compared.")
+    message = f"🎲 {len(queue)} prompt{'s' if len(queue) != 1 else ''} to compare. The review panel is under Overall History."
+    return review_outputs(queue[0], history) + (queue[1:], message)
+
+
+def show_reviews_after_batch(current):
+    """After a batch, open the first waiting set unless something is already being reviewed."""
+    if current or not waiting_reviews():
+        return candidate_skip() + (gr.skip(), gr.skip())
+    return show_waiting_reviews()
+
+
+def generate_extra_versions(
+    entry, prompt, title, label, versions, server_address, workflow_file, prompt_node_id,
+    embedding_string, lora_string, lora_triggers, resize_checkbox, save_mode_radio,
+    progress, step_prefix, base_prog, chunk_prog
+):
+    """Versions 2..N of one batch prompt, kept aside to compare with version 1.
+    Yields (base image, detailed image, status)."""
+    cand_dir = os.path.join(CANDIDATES_DIR, f"{int(time.time())}_{uuid.uuid4().hex[:6]}")
+    os.makedirs(cand_dir, exist_ok=True)
+    saved_paths = list(entry.get("saved_paths") or [])
+    review = {
+        "dir": cand_dir, "history_idx": None, "entry_thumb": entry.get("thumb_path"),
+        "entry_paths": saved_paths, "prompt": prompt, "total": versions - 1, "items": [],
+        "label": f"{label} {title}".strip(),
+    }
+    for k in range(1, versions):
+        ks_seed, face_seed = resolve_seed(-1), resolve_seed(-1)
+        paths = [os.path.join(cand_dir, f"cand_{k + 1:02d}_{n + 1}.png") for n in range(len(saved_paths) or 1)]
+        base = det = None
+        status = ""
+        for preview_base, preview_det, status, _ in run_comfy_generation(
+            prompt, server_address, workflow_file, prompt_node_id,
+            embedding_string, lora_string, lora_triggers, ks_seed, face_seed,
+            resize_image=resize_checkbox, save_mode=save_mode_radio, progress_obj=progress,
+            step_prefix=f"{step_prefix}version {k + 1}/{versions}: ",
+            base_prog=base_prog + chunk_prog * k / versions, chunk_prog=chunk_prog / versions,
+            direct_filepaths=paths
+        ):
+            base = preview_base if preview_base is not None else base
+            det = preview_det if preview_det is not None else det
+            yield base, det, status
+        if str(status).startswith("Success") and any(os.path.exists(p) for p in paths):
+            best = det or base
+            review["items"].append({
+                "index": k + 1, "paths": paths, "thumb": save_candidate_thumbnail(best, cand_dir, k + 1),
+                "ks_seed": ks_seed, "face_seed": face_seed, "meta": best.info.get("cupb_meta"),
+            })
+            store_review(review)  # saved at once, so Stop keeps what is finished
+        elif str(status).startswith("Error"):
+            break
+    if not review["items"]:
+        discard_candidate_batch(review)
 
 
 def resume_batch(history_list, progress=gr.Progress()):
@@ -3068,6 +3173,10 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
                 queue=False
             )
 
+            batch_versions_slider = gr.Slider(
+                1, 10, value=1, step=1, label="Versions per prompt",
+                info="2 or more: compare them under Overall History when the batch is done. Version 1 is saved to the folder until you pick another."
+            )
             batch_gen_btn = gr.Button("Run Batch Process", variant="primary")
             batch_resume_btn = gr.Button("⏯️ Resume Stopped Batch")
             gr.Markdown("Resume continues the last unfinished batch with its original settings. "
@@ -3082,6 +3191,7 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
                 with gr.Column(scale=5, elem_classes=["history-left-col"]):
                     gr.Markdown("**🖼️ Generation Library**")
                     history_reload_btn = gr.Button("🔃 Reload History", size="sm")
+                    show_reviews_btn = gr.Button("🎲 Compare Waiting Versions", size="sm")
                     with gr.Accordion("🗂️ Day / Batch Actions", open=False):
                         group_dropdown = gr.Dropdown(choices=[], label="Day or batch", interactive=True)
                         with gr.Row():
@@ -3716,6 +3826,12 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
     # Stopping a group re-run still shows the versions that were finished.
     stop_btn.click(**next_review)
 
+    # --- Comparing batch versions ---
+    review_load_outputs = candidate_outputs + [review_queue_state, status_output]
+    show_reviews_btn.click(fn=show_waiting_reviews, inputs=None, outputs=review_load_outputs, queue=False)
+    for event in (batch_event, resume_event):
+        event.then(fn=show_reviews_after_batch, inputs=[candidates_state], outputs=review_load_outputs, queue=False)
+
     # --- Seed & settings of the selected image ---
     def show_meta(idx, history):
         if idx is None or idx >= len(history):
@@ -3762,6 +3878,7 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
         "server": server_addr_input, "workflow": workflow_file_input, "node_id": node_id_input,
         "ks_seed": ksampler_seed_input, "ks_control": ksampler_seed_control,
         "face_seed": face_seed_input, "face_control": face_seed_control,
+        "batch_versions": batch_versions_slider,
     }
     setting_keys = list(settings_components)
     setting_widgets = list(settings_components.values())
