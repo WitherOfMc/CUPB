@@ -195,6 +195,50 @@ def history_group_labels(history_list):
     return labels
 
 
+def history_groups(history_list):
+    """{dropdown label: [entries]} for every whole day and every batch run, newest first."""
+    days, batches = {}, {}
+    for item in history_list:
+        created = item.get("created")
+        if not created:
+            continue
+        days.setdefault(datetime.fromtimestamp(created).date(), []).append(item)
+        if item.get("batch_id"):
+            batches.setdefault(item["batch_id"], []).append(item)
+    groups = {}
+    for day in sorted(days, reverse=True):
+        entries = days[day]
+        groups[f"Whole day · {day:%a} {day.day} {day:%b %Y} ({len(entries)} images)"] = entries
+        for batch in batches.values():
+            first = datetime.fromtimestamp(min(e["created"] for e in batch))
+            if first.date() == day:
+                groups[f"    Batch · {first.day} {first:%b %Y} {first:%H:%M:%S} ({len(batch)} images)"] = batch
+    return groups
+
+
+def replace_in_group(group_label, find_str, replace_str, case_sensitive, whole_word):
+    """Replace a word in the saved prompts of one day or batch. Images are not changed."""
+    history = load_history()
+    entries = history_groups(history).get(group_label)
+    if not entries:
+        return "⚠️ Choose a day or batch first (the list updates when the history changes)."
+    if not find_str:
+        return "⚠️ Please specify text to find."
+    changes = []
+    for item in entries:
+        updated, _ = replace_text_in_prompt(item.get("prompt", ""), find_str, replace_str, case_sensitive, whole_word)
+        if updated != item.get("prompt", ""):
+            changes.append((item, updated))
+    if not changes:
+        return f"⚠️ '{find_str}' was not found in any of the {len(entries)} prompts."
+    if os.path.exists(HISTORY_FILE):
+        shutil.copy2(HISTORY_FILE, os.path.join(HISTORY_DIR, "history_before_replace.json"))
+    for item, updated in changes:
+        item["prompt"] = updated
+    save_history(history)
+    return (f"✅ Changed {len(changes)} of {len(entries)} prompts. The images stay the same until you re-run them.")
+
+
 def format_history_for_gallery(history_list, limit=MAX_HISTORY_VIEW):
     # IMPORTANT: one gallery tile per history entry, always. The gallery's click index is used as an
     # index into history_list, so silently skipping an entry (e.g. missing thumbnail file) would
@@ -1948,6 +1992,104 @@ def inpaint_region_candidates(
     )
 
 
+# --- RE-RUN A WHOLE DAY OR BATCH ---
+def rerun_group(
+    group_label, confirmed,
+    server_address, workflow_file, prompt_node_id,
+    embedding_string, lora_string, lora_triggers,
+    resize_checkbox, save_mode_radio,
+    progress=gr.Progress()
+):
+    """Re-generate every image of one day or batch. An image is only replaced after its new
+    version was generated, so stopping or an error leaves the remaining images as they were."""
+    keep = (gr.skip(),) * 2
+    # image_base, image_detailed, status, history_state, history_gallery, selected idx,
+    # inspector image, file badge, title, prompt, inpaint editor, confirm box
+    def out(status, history=gr.skip(), gallery=gr.skip(), images=keep, done=False):
+        cleared = (None, None, "", "", "", None) if done else (gr.skip(),) * 6
+        return images + (status, history, gallery) + cleared + (False if done else gr.skip(),)
+
+    entries = history_groups(load_history()).get(group_label)
+    if not entries:
+        yield out("⚠️ Choose a day or batch first.")
+        return
+    if not confirmed:
+        yield out(f"⚠️ Tick the confirmation box to re-run {len(entries)} images.")
+        return
+
+    final_lora_string, final_lora_triggers = combine_lora_args(lora_string, lora_triggers)
+    total = len(entries)
+    done = 0
+    problem = ""
+    tmp_dir = os.path.join(HISTORY_DIR, f"rerun_tmp_{uuid.uuid4().hex[:6]}")
+
+    for i, entry in enumerate(entries):
+        os.makedirs(tmp_dir, exist_ok=True)
+        saved_paths = list(entry.get("saved_paths") or [])
+        n_paths = len(saved_paths) or (2 if save_mode_radio == "Save Both" else 1)
+        tmp_paths = [os.path.join(tmp_dir, f"{i}_{k}.png") for k in range(n_paths)]
+        last_base = last_det = None
+        status = ""
+
+        for preview_base, preview_det, status, _ in run_comfy_generation(
+            entry.get("prompt", ""), server_address, workflow_file, prompt_node_id,
+            embedding_string, final_lora_string, final_lora_triggers,
+            resolve_seed(-1), resolve_seed(-1),
+            resize_image=resize_checkbox, save_mode=save_mode_radio,
+            progress_obj=progress, step_prefix=f"[Re-run {i + 1}/{total}] ",
+            base_prog=i / total, chunk_prog=1 / total, direct_filepaths=tmp_paths
+        ):
+            last_base = preview_base if preview_base is not None else last_base
+            last_det = preview_det if preview_det is not None else last_det
+            yield out(status, images=(last_base, last_det))
+
+        new_files = [(k, p) for k, p in enumerate(tmp_paths) if os.path.exists(p)]
+        if not str(status).startswith("Success") or not new_files:
+            problem = status
+            if str(status).startswith("Error"):
+                break
+            continue
+
+        # Read from disk again, so images generated in the meantime are not lost.
+        history = load_history()
+        idx = next((n for n, e in enumerate(history) if e.get("thumb_path") == entry.get("thumb_path")), None)
+        if idx is None:
+            problem = "An entry changed while re-running, so it was skipped."
+            continue
+        if saved_paths:
+            final_paths = saved_paths
+        else:
+            final_paths = [f"upscaled_rerun_{uuid.uuid4().hex[:8]}_{k + 1}.png" for k in range(n_paths)]
+        for k, tmp_path in new_files:
+            backup_existing_file(final_paths[k])
+            os.makedirs(os.path.dirname(final_paths[k]) or ".", exist_ok=True)
+            shutil.move(tmp_path, final_paths[k])
+        if not saved_paths:
+            final_paths = [p for p in final_paths if os.path.exists(p)]
+
+        updated = create_and_save_thumbnail(
+            last_det or last_base, entry.get("prompt", ""), entry.get("title", ""), final_paths
+        )
+        history[idx] = keep_group(updated, history[idx])
+        save_history(history)
+        old_thumb = entry.get("thumb_path")
+        if old_thumb and os.path.exists(old_thumb):
+            os.remove(old_thumb)
+        done += 1
+        yield out(f"Re-ran {done} of {total}.", history, gr.update(value=format_history_for_gallery(history)))
+
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    gc.collect()
+    history = load_history()
+    message = f"✅ Re-ran {done} of {total} images. Previous versions are kept as '_old'."
+    if done < total:
+        message = f"⚠️ Re-ran {done} of {total} images; the others are unchanged. {problem}"
+    # Empty the gallery first, so that every tile can be clicked again afterwards.
+    yield out(message, history, gr.update(value=[]), done=True)
+    time.sleep(0.2)
+    yield out(message, history, gr.update(value=format_history_for_gallery(history)), done=True)
+
+
 # --- CUSTOM STYLING & SHORTCUT SCRIPT ---
 CUSTOM_CSS = """
 .portrait-gallery .grid-wrap {
@@ -2483,6 +2625,18 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
                 with gr.Column(scale=5, elem_classes=["history-left-col"]):
                     gr.Markdown("**🖼️ Generation Library**")
                     history_reload_btn = gr.Button("🔃 Reload History", size="sm")
+                    with gr.Accordion("🗂️ Day / Batch Actions", open=False):
+                        group_dropdown = gr.Dropdown(choices=[], label="Day or batch", interactive=True)
+                        with gr.Row():
+                            group_find_input = gr.Textbox(label="Find Word", placeholder="e.g. table", lines=1)
+                            group_replace_input = gr.Textbox(label="Replace With", placeholder="e.g. chair", lines=1)
+                        with gr.Row():
+                            group_whole_word = gr.Checkbox(label="Whole Words Only", value=True)
+                            group_case = gr.Checkbox(label="Case Sensitive", value=False)
+                        group_replace_btn = gr.Button("🔄 Replace in These Prompts", variant="secondary")
+                        group_confirm = gr.Checkbox(label="Yes, re-run every image in this day / batch", value=False)
+                        group_rerun_btn = gr.Button("🔁 Re-run Whole Day / Batch", variant="primary")
+                        group_status = gr.Textbox(label="Status", interactive=False, lines=2)
                     history_gallery = gr.Gallery(
                         label="History Browser",
                         value=format_history_for_gallery(INITIAL_HISTORY),
@@ -2879,6 +3033,38 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
     # Also on page load, so a browser refresh doesn't show the history from app start.
     demo.load(fn=reload_history, inputs=None, outputs=reload_outputs)
 
+    # --- Day / batch actions ---
+    def update_group_choices(history, current):
+        choices = list(history_groups(history))
+        return gr.update(choices=choices, value=current if current in choices else None)
+
+    history_gallery.change(
+        fn=update_group_choices, inputs=[history_state, group_dropdown], outputs=[group_dropdown], queue=False
+    )
+    # A different selection needs a new confirmation.
+    group_dropdown.change(fn=lambda: False, inputs=None, outputs=[group_confirm], queue=False)
+    group_replace_btn.click(
+        fn=replace_in_group,
+        inputs=[group_dropdown, group_find_input, group_replace_input, group_case, group_whole_word],
+        outputs=[group_status],
+        queue=False
+    ).then(fn=reload_history, inputs=None, outputs=reload_outputs)
+
+    group_rerun_event = group_rerun_btn.click(
+        fn=rerun_group,
+        inputs=[
+            group_dropdown, group_confirm,
+            server_addr_input, workflow_file_input, node_id_input,
+            embedding_input, lora_input, lora_triggers_input,
+            resize_checkbox, save_mode_radio,
+        ],
+        outputs=[
+            image_base_out, image_detailed_out, status_output, history_state, history_gallery,
+            selected_history_idx, selected_full_image_view, selected_file_path_view,
+            selected_title_view, selected_prompt_view, inpaint_editor, group_confirm
+        ]
+    )
+
     candidate_outputs = [
         candidates_state, cand_gallery, cand_panel, cand_status,
         cand_existing_image, cand_preview_image, cand_selected_idx, cand_pick_info
@@ -3009,7 +3195,7 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
         fn=interrupt_comfy,
         inputs=[server_addr_input],
         outputs=[status_output],
-        cancels=[single_event, batch_event, rerun_same_event, rerun_diff_event, rerun_extra_lora_event, inpaint_event],
+        cancels=[single_event, batch_event, rerun_same_event, rerun_diff_event, rerun_extra_lora_event, inpaint_event, group_rerun_event],
         queue=False
     )
 
