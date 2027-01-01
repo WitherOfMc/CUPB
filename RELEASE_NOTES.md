@@ -1,8 +1,7 @@
-## CUPB v1.8.0
+## CUPB v1.8.1
 
 ### New
-- **LoRA Picker** in Settings: choose LoRAs from your ComfyUI list and set a strength for each.
-- **Compare Grid** tab: the same prompt and seed with different LoRA strengths, CFG, steps, sampler or seed, side by side.
+- **Clean Up _old Images** now starts in the app's own folder, and **Browse** opens inside it so you can pick a subfolder.
 
 ### How to update
 Download the new `CUPB.exe` below and replace the old one in the same folder.

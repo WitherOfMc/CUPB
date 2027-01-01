@@ -142,21 +142,31 @@ def is_old_image(name):
 
 
 def browse_for_folder(current):
-    """Open the Windows folder picker on the PC that runs the app."""
+    """Open a Windows window inside the current folder (or the app's folder) to pick a (sub)folder."""
     if os.name != "nt":
         return current, "Folder browsing works on Windows only. Type the folder path instead."
+    start = os.path.realpath((current or "").strip().strip('"') or ".")
+    if not os.path.isdir(start):
+        start = os.getcwd()
+    # The file window (unlike the old folder tree) opens directly in InitialDirectory.
+    # The start folder is passed as an environment variable, never as part of the script.
     script = (
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;"
         "Add-Type -AssemblyName System.Windows.Forms;"
         "$owner = New-Object System.Windows.Forms.Form -Property @{TopMost = $true};"
-        "$dialog = New-Object System.Windows.Forms.FolderBrowserDialog;"
-        "$dialog.Description = 'Choose the folder to clean up';"
-        "if ($dialog.ShowDialog($owner) -eq 'OK') { $dialog.SelectedPath }"
+        "$dialog = New-Object System.Windows.Forms.OpenFileDialog;"
+        "$dialog.Title = 'Open the folder you want to clean up, then click Open';"
+        "$dialog.InitialDirectory = $env:CUPB_START_FOLDER;"
+        "$dialog.Filter = 'Folders|*.folders_only';"
+        "$dialog.CheckFileExists = $false;"
+        "$dialog.FileName = 'Select this folder';"
+        "if ($dialog.ShowDialog($owner) -eq 'OK') { [System.IO.Path]::GetDirectoryName($dialog.FileName) }"
     )
     try:
         result = subprocess.run(
             ["powershell", "-NoProfile", "-STA", "-Command", script],
             capture_output=True, encoding="utf-8", timeout=600,
+            env=dict(os.environ, CUPB_START_FOLDER=start),
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -167,9 +177,7 @@ def browse_for_folder(current):
 
 def find_old_images(folder):
     """List _old images in a folder and its subfolders. Nothing is deleted here."""
-    folder = (folder or "").strip().strip('"')
-    if not folder:
-        return [], "⚠️ Choose a folder first."
+    folder = (folder or "").strip().strip('"') or "."  # empty means the app's own folder
     root = os.path.realpath(folder)
     if not os.path.isdir(root):
         return [], f"⚠️ Folder not found: {folder}"
@@ -3369,7 +3377,7 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
         gr.Markdown("Removes previous versions (files ending in `_old`) from a folder **and all its subfolders**. "
                     "Revert no longer works for images whose `_old` file is deleted.")
         with gr.Row():
-            cleanup_folder_input = gr.Textbox(label="Folder", placeholder="e.g. Greeting, or a full path", scale=4)
+            cleanup_folder_input = gr.Textbox(label="Folder", value=os.getcwd(), placeholder="Empty = the app's own folder", scale=4)
             cleanup_browse_btn = gr.Button("📁 Browse", scale=1)
         cleanup_find_btn = gr.Button("🔍 Find _old Images")
         cleanup_status = gr.Textbox(label="Result", interactive=False, lines=4, max_lines=20)
@@ -4196,7 +4204,7 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
         "server": server_addr_input, "workflow": workflow_file_input, "node_id": node_id_input,
         "ks_seed": ksampler_seed_input, "ks_control": ksampler_seed_control,
         "face_seed": face_seed_input, "face_control": face_seed_control,
-        "batch_versions": batch_versions_slider, "cleanup_folder": cleanup_folder_input,
+        "batch_versions": batch_versions_slider,
     }
     setting_keys = list(settings_components)
     setting_widgets = list(settings_components.values())
