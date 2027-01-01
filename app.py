@@ -2500,6 +2500,7 @@ def inpaint_guide_html():
 <li>Brush size: use the brush button in the top-right corner of the editor.</li>
 <li>Mistake: the ↺ button undoes the last stroke. <b>Reload Selected Image</b> clears all paint.</li>
 <li>A rough scribble is fine.</li>
+<li><b>Fill</b> (under the brush button) paints the whole rectangle around what you painted. Draw a rough box around a part, click <b>Fill</b>, and you see exactly what will be redone. The ↺ button takes the fill away again.</li>
 </ul>
 {inpaint_box_html()}
 <h3>Examples</h3>
@@ -2939,6 +2940,21 @@ CUSTOM_CSS = """
     padding: 6px !important;
 }
 
+/* "Fill" button, under the brush icon in the paint editor */
+.inpaint-editor .fill-box-btn {
+    display: block;
+    margin: 6px 0 0 auto;
+    padding: 3px 10px;
+    border-radius: var(--radius-sm, 4px);
+    border: 1px solid var(--border-color-primary, #ccc);
+    background: var(--background-fill-primary, #fff);
+    color: var(--body-text-color, #222);
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+    pointer-events: auto;
+}
+
 /* Keep the paint canvas laid out while its panel is closed */
 #inpaint_accordion > .label-wrap:not(.open) + div {
     display: block !important;
@@ -3168,6 +3184,93 @@ SHORTCUT_JS = """
             inpaintStale = true;
         }
     }, true);
+
+    // ---------- Inpaint: "Fill" button under the brush icon ----------
+    // Fills the rectangle around everything painted. It paints with the editor's own brush
+    // (synthetic mouse strokes), so the fill counts for inpainting and Undo removes it.
+    const nextFrame = function() { return new Promise(function(r) { requestAnimationFrame(function() { r(); }); }); };
+
+    function alphaBounds(canvas) {
+        const w = canvas.width, h = canvas.height;
+        if (!w || !h) return null;
+        const data = canvas.getContext('2d').getImageData(0, 0, w, h).data;
+        let left = w, top = h, right = -1, bottom = -1;
+        for (let y = 0; y < h; y++) {
+            for (let x = 0; x < w; x++) {
+                if (data[(y * w + x) * 4 + 3] > 20) {
+                    if (x < left) left = x;
+                    if (x > right) right = x;
+                    if (y < top) top = y;
+                    if (y > bottom) bottom = y;
+                }
+            }
+        }
+        return right < 0 ? null : { left: left, top: top, right: right + 1, bottom: bottom + 1 };
+    }
+
+    async function fillPaintedBox(editor, button) {
+        const pad = editor.querySelector('canvas[key="interface"]');
+        const mask = editor.querySelector('canvas[key="mask"]');
+        const box = pad && mask ? alphaBounds(mask) : null;
+        if (!box) {
+            button.textContent = 'Paint first';
+            setTimeout(function() { button.textContent = 'Fill'; }, 1500);
+            return;
+        }
+        const rect = pad.getBoundingClientRect();
+        const sx = rect.width / mask.width, sy = rect.height / mask.height;
+        const send = function(type, x, y) {
+            pad.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true,
+                clientX: rect.left + x * sx, clientY: rect.top + y * sy }));
+        };
+        // The brush size isn't readable from the page, so measure the brush circle it draws.
+        send('mousemove', (box.left + box.right) / 2, (box.top + box.bottom) / 2);
+        await nextFrame();
+        await nextFrame();
+        const cursor = alphaBounds(pad);
+        const brush = cursor ? (cursor.right - cursor.left) * mask.width / pad.width : 10 / sx;
+
+        const inset = brush * 0.35;
+        let x0 = box.left + inset, x1 = box.right - inset;
+        let y0 = box.top + inset, y1 = box.bottom - inset;
+        if (x0 > x1) x0 = x1 = (box.left + box.right) / 2;
+        if (y0 > y1) y0 = y1 = (box.top + box.bottom) / 2;
+        const rows = Math.max(1, Math.ceil((y1 - y0) / (brush * 0.6)));
+
+        send('mousedown', x0, y0);
+        for (let i = 0; i <= rows; i++) {
+            const y = y0 + (y1 - y0) * i / rows;
+            const ends = i % 2 ? [x1, x0] : [x0, x1];
+            ends.forEach(function(x) {
+                // Twice on each corner keeps the editor's curve smoothing from cutting it off.
+                send('mousemove', x, y);
+                send('mousemove', x, y);
+            });
+        }
+        send('mouseup', rows % 2 ? x0 : x1, y1);
+    }
+
+    function addFillButtons() {
+        document.querySelectorAll('.inpaint-editor').forEach(function(editor) {
+            const brush = editor.querySelector('button[aria-label="Use brush"]');
+            if (!brush || editor.querySelector('.fill-box-btn')) return;
+            const wrap = brush.closest('.wrap');
+            if (!wrap) return;
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'fill-box-btn';
+            button.textContent = 'Fill';
+            button.title = 'Fill the whole box around what you painted';
+            button.addEventListener('click', function(e) {
+                e.preventDefault();
+                e.stopPropagation();
+                fillPaintedBox(editor, button);
+            });
+            wrap.appendChild(button);
+        });
+    }
+    new MutationObserver(addFillButtons).observe(document.body, { childList: true, subtree: true });
+    addFillButtons();
 
     // ---------- Date/time bars in the history library ----------
     function drawHistoryBars() {
