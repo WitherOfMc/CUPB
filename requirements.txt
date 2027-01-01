@@ -6,3 +6,4 @@ pydantic<2
 numpy<2
 pillow<11
 websocket-client
+send2trash

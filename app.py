@@ -18,6 +18,8 @@ import re
 import random
 import gc
 import zipfile
+import subprocess
+from send2trash import send2trash
 import time
 from datetime import datetime
 import shutil
@@ -132,6 +134,83 @@ def safe_image_path(path):
         return None
     root = os.path.realpath(".")
     return path if os.path.realpath(path).startswith(root + os.sep) else None
+
+
+def is_old_image(name):
+    stem, ext = os.path.splitext(name)
+    return stem.lower().endswith("_old") and ext.lower() in IMAGE_EXTENSIONS
+
+
+def browse_for_folder(current):
+    """Open the Windows folder picker on the PC that runs the app."""
+    if os.name != "nt":
+        return current, "Folder browsing works on Windows only. Type the folder path instead."
+    script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;"
+        "Add-Type -AssemblyName System.Windows.Forms;"
+        "$owner = New-Object System.Windows.Forms.Form -Property @{TopMost = $true};"
+        "$dialog = New-Object System.Windows.Forms.FolderBrowserDialog;"
+        "$dialog.Description = 'Choose the folder to clean up';"
+        "if ($dialog.ShowDialog($owner) -eq 'OK') { $dialog.SelectedPath }"
+    )
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-STA", "-Command", script],
+            capture_output=True, encoding="utf-8", timeout=600,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return current, f"⚠️ Could not open the folder picker ({e}). Type the folder path instead."
+    chosen = result.stdout.strip()
+    return (chosen, "Folder chosen. Click 'Find _old Images'.") if chosen else (current, "No folder chosen.")
+
+
+def find_old_images(folder):
+    """List _old images in a folder and its subfolders. Nothing is deleted here."""
+    folder = (folder or "").strip().strip('"')
+    if not folder:
+        return [], "⚠️ Choose a folder first."
+    root = os.path.realpath(folder)
+    if not os.path.isdir(root):
+        return [], f"⚠️ Folder not found: {folder}"
+    if os.path.dirname(root) == root:
+        return [], "⚠️ Choose a folder, not a whole drive."
+    found, size = [], 0
+    for current, dirs, files in os.walk(root):
+        # Don't follow links or junctions that lead somewhere else.
+        dirs[:] = [d for d in dirs if os.path.normcase(os.path.realpath(os.path.join(current, d)))
+                   == os.path.normcase(os.path.join(current, d))]
+        for name in files:
+            path = os.path.join(current, name)
+            if is_old_image(name) and not os.path.islink(path):
+                found.append(path)
+                size += os.path.getsize(path)
+    if not found:
+        return [], f"No _old images in {root} or its subfolders."
+    examples = "\n".join(os.path.relpath(p, root) for p in found[:15])
+    more = f"\n... and {len(found) - 15} more" if len(found) > 15 else ""
+    return found, f"Found {len(found)} _old images ({size / 1048576:.1f} MB) in {root}:\n{examples}{more}"
+
+
+def delete_old_images(found, confirmed):
+    """Move the images from the last search to the Recycle Bin."""
+    if not found:
+        return [], False, "⚠️ Click 'Find _old Images' first."
+    if not confirmed:
+        return found, False, f"⚠️ Tick the confirmation box to delete {len(found)} images."
+    deleted, failed = 0, []
+    for path in found:
+        if not os.path.isfile(path) or not is_old_image(os.path.basename(path)):
+            continue
+        try:
+            send2trash(path)
+            deleted += 1
+        except OSError as e:
+            failed.append(f"{path}: {e}")
+    message = f"✅ Moved {deleted} _old images to the Recycle Bin. Empty it to free the disk space."
+    if failed:
+        message += f"\n⚠️ {len(failed)} could not be deleted, for example {failed[0]}"
+    return [], False, message
 
 
 def create_backup(include_images):
@@ -3113,6 +3192,33 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
         with gr.Row():
             enable_prompt_helper = gr.Checkbox(label="Enable Illustrious Prompt Helper", value=True)
 
+        gr.Markdown("### 🧹 Clean Up _old Images")
+        gr.Markdown("Removes previous versions (files ending in `_old`) from a folder **and all its subfolders**. "
+                    "Revert no longer works for images whose `_old` file is deleted.")
+        with gr.Row():
+            cleanup_folder_input = gr.Textbox(label="Folder", placeholder="e.g. Greeting, or a full path", scale=4)
+            cleanup_browse_btn = gr.Button("📁 Browse", scale=1)
+        cleanup_find_btn = gr.Button("🔍 Find _old Images")
+        cleanup_status = gr.Textbox(label="Result", interactive=False, lines=4, max_lines=20)
+        cleanup_confirm = gr.Checkbox(label="Yes, move these images to the Recycle Bin", value=False)
+        cleanup_delete_btn = gr.Button("🗑️ Delete Found _old Images", variant="stop")
+        cleanup_found = gr.State([])
+
+        cleanup_browse_btn.click(
+            fn=browse_for_folder, inputs=[cleanup_folder_input], outputs=[cleanup_folder_input, cleanup_status]
+        )
+        cleanup_find_btn.click(
+            fn=find_old_images, inputs=[cleanup_folder_input], outputs=[cleanup_found, cleanup_status]
+        ).then(fn=lambda: False, inputs=None, outputs=[cleanup_confirm], queue=False)
+        # Another folder needs a new search.
+        cleanup_folder_input.change(
+            fn=lambda: ([], False), inputs=None, outputs=[cleanup_found, cleanup_confirm], queue=False
+        )
+        cleanup_delete_btn.click(
+            fn=delete_old_images, inputs=[cleanup_found, cleanup_confirm],
+            outputs=[cleanup_found, cleanup_confirm, cleanup_status]
+        )
+
         with gr.Accordion("Advanced Connection Setup", open=False):
             with gr.Row():
                 server_addr_input = gr.Textbox(value="127.0.0.1:8188", label="Server Address")
@@ -3878,7 +3984,7 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
         "server": server_addr_input, "workflow": workflow_file_input, "node_id": node_id_input,
         "ks_seed": ksampler_seed_input, "ks_control": ksampler_seed_control,
         "face_seed": face_seed_input, "face_control": face_seed_control,
-        "batch_versions": batch_versions_slider,
+        "batch_versions": batch_versions_slider, "cleanup_folder": cleanup_folder_input,
     }
     setting_keys = list(settings_components)
     setting_widgets = list(settings_components.values())
