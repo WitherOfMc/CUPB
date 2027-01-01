@@ -3142,6 +3142,25 @@ SHORTCUT_JS = """
         }
     }
 
+    // ---------- Inpaint accordion: reload an image that changed while it was closed ----------
+    let inpaintStale = false;
+    document.addEventListener('click', function(e) {
+        const box = document.getElementById('inpaint_accordion');
+        const header = box && box.querySelector('.label-wrap');
+        if (!header) return;
+        const isOpen = function() { return header.classList.contains('open'); };
+        if (header.contains(e.target)) {
+            setTimeout(function() {
+                if (isOpen() && inpaintStale) {
+                    inpaintStale = false;
+                    triggerBtn('inpaint_load_btn_id');
+                }
+            }, 300);
+        } else if (!isOpen() && e.target.closest('.history-gallery button.thumbnail-item, .candidate-actions button')) {
+            inpaintStale = true;
+        }
+    }, true);
+
     // ---------- Date/time bars in the history library ----------
     function drawHistoryBars() {
         document.querySelectorAll('.history-gallery .grid-container').forEach(function(grid) {
@@ -3585,8 +3604,9 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
                         elem_classes=["title-badge"],
                         placeholder=""
                     )
-                    selected_meta_view = gr.Textbox(label="Seed & Settings", interactive=False, lines=3, show_copy_button=True)
-                    use_meta_btn = gr.Button("🎯 Use These Seeds & Settings in Single Generation", size="sm")
+                    with gr.Accordion("🎲 Seed & Settings", open=False):
+                        selected_meta_view = gr.Textbox(label="Seed & Settings", interactive=False, lines=3, show_copy_button=True)
+                        use_meta_btn = gr.Button("🎯 Use These Seeds & Settings in Single Generation", size="sm")
                     selected_prompt_view = gr.Textbox(
                         label="Prompt (Editable) — Shortcut: \\ key to Re-run",
                         interactive=True,
@@ -3654,9 +3674,8 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
                         revert_btn = gr.Button("↩️ Revert", variant="stop")
 
                     # --- REGION INPAINT ---
-                    with gr.Column():
+                    with gr.Accordion("🖌️ Inpaint a Region", open=False, elem_id="inpaint_accordion"):
                         gr.Markdown(
-                            "### 🖌️ Inpaint a Region\n"
                             "Paint over the part you want redone (e.g. the hands). A rough scribble is fine — "
                             "with *box mode* on it's turned into a rectangle around everything you painted. "
                             "Only that area is regenerated and blended back in. "
@@ -3668,7 +3687,7 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
                             source="upload", tool="sketch", type="pil", interactive=True,
                             height=950, elem_classes=["inpaint-editor"]
                         )
-                        inpaint_load_btn = gr.Button("📥 Reload Selected Image (clears painting)", size="sm")
+                        inpaint_load_btn = gr.Button("📥 Reload Selected Image (clears painting)", size="sm", elem_id="inpaint_load_btn_id")
                         inpaint_mode = gr.Radio(
                             INPAINT_MODES, value="Redo area", label="What to do"
                         )
