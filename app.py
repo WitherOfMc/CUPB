@@ -27,7 +27,7 @@ import hashlib
 import math
 import urllib.error
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 # Generate a unique client ID for this session
 client_id = str(uuid.uuid4())
@@ -789,7 +789,7 @@ def run_comfy_generation(
     ksampler_seed, face_seed,
     resize_image=False, save_mode="Save Both", save_folder="",
     custom_filename="", progress_obj=None, step_prefix="",
-    base_prog=0.0, chunk_prog=1.0, direct_filepaths=None
+    base_prog=0.0, chunk_prog=1.0, direct_filepaths=None, node_overrides=None
 ):
     def set_prog(fraction, text):
         if progress_obj is not None:
@@ -854,21 +854,24 @@ def run_comfy_generation(
     sent_negative = workflow.get("7", {}).get("inputs", {}).get("text", "(no node 7 text found)")
     print(f"[DEBUG COMFY ENGINE] Final Negative Prompt (Node 7):\n  -> {sent_negative}")
 
-    lora_files = []
-    for item in [l.strip() for l in (lora_string or "").split(",") if l.strip()]:
-        clean_name = re.sub(r'\.(safetensors|pt|ckpt)$', '', item, flags=re.IGNORECASE)
-        lora_files.append(f"{clean_name}.safetensors")
+    for (node, field), value in (node_overrides or {}).items():
+        if field not in workflow.get(node, {}).get("inputs", {}):
+            yield None, None, f"Error: the workflow has no '{field}' setting in node {node}.", []
+            return
+        workflow[node]["inputs"][field] = value
+
+    lora_files = [(f"{name}.safetensors", strength) for name, strength in parse_loras(lora_string)]
 
     current_model = ["4", 0]
     current_clip = ["19", 0]
 
-    for idx, lora_file in enumerate(lora_files):
+    for idx, (lora_file, strength) in enumerate(lora_files):
         loader_node_id = f"dynamic_lora_{idx+1}"
         workflow[loader_node_id] = {
             "inputs": {
                 "lora_name": lora_file,
-                "strength_model": 1.0,
-                "strength_clip": 1.0,
+                "strength_model": strength,
+                "strength_clip": strength,
                 "model": current_model,
                 "clip": current_clip
             },
@@ -1485,14 +1488,175 @@ def candidate_reset_updates():
     return (None, [], gr.update(visible=False), "", None, None, None, CANDIDATE_PICK_HINT)
 
 
+LORA_ROWS = 6
+GRID_DIR = os.path.join(HISTORY_DIR, "grids")
+MAX_GRID_CELLS = 25
+GRID_AXES = ["(none)", "LoRA strength", "CFG", "Steps", "Sampler", "Seed"]
+
+
+def parse_loras(lora_string):
+    """'name:0.8, other' -> [('name', 0.8), ('other', 1.0)]."""
+    loras = []
+    for item in [x.strip() for x in (lora_string or "").split(",") if x.strip()]:
+        match = re.fullmatch(r"(.*?)(?:\s*:\s*(-?\d*\.?\d+))?", item)
+        name = re.sub(r"\.(safetensors|pt|ckpt)$", "", match.group(1).strip(), flags=re.IGNORECASE)
+        if name:
+            loras.append((name, float(match.group(2)) if match.group(2) else 1.0))
+    return loras
+
+
+def format_loras(loras):
+    return ", ".join(name if strength == 1 else f"{name}:{round(strength, 2):g}" for name, strength in loras)
+
+
+def fetch_loras(server_address):
+    """Ask ComfyUI which LoRA files it has."""
+    with urllib.request.urlopen(f"http://{server_address}/object_info/LoraLoader", timeout=5) as response:
+        spec = json.loads(response.read())["LoraLoader"]["input"]["required"]["lora_name"]
+    names = spec[0] if isinstance(spec[0], list) else spec[1]["options"]
+    return [re.sub(r"\.(safetensors|pt|ckpt)$", "", n, flags=re.IGNORECASE) for n in names]
+
+
+def refresh_lora_choices(server_address):
+    try:
+        names = fetch_loras(server_address)
+    except Exception as e:
+        note = f"⚠️ Could not get the LoRA list from ComfyUI ({e}). Start ComfyUI and click Refresh."
+        return tuple(gr.skip() for _ in range(LORA_ROWS + 2)) + (note,)
+    update = gr.update(choices=names)
+    return (update,) * (LORA_ROWS + 2) + (f"{len(names)} LoRAs found.",)
+
+
+def rows_from_loras(lora_string):
+    loras = parse_loras(lora_string)[:LORA_ROWS]
+    loras += [(None, 1.0)] * (LORA_ROWS - len(loras))
+    return [gr.update(value=name) for name, _ in loras] + [gr.update(value=strength) for _, strength in loras]
+
+
+def loras_from_rows(lora_string, *values):
+    names, strengths = values[:LORA_ROWS], values[LORA_ROWS:]
+    chosen = [(n, float(w)) for n, w in zip(names, strengths) if n]
+    return format_loras(chosen + parse_loras(lora_string)[LORA_ROWS:])  # keep extras typed by hand
+
+
+# --- COMPARISON GRID ---
+def parse_axis(kind, text, lora_name):
+    """[(label, value)] for one grid axis. Raises ValueError with a message for the user."""
+    if kind == "(none)":
+        return [("", None)]
+    values = [v.strip() for v in (text or "").split(",") if v.strip()]
+    if not values:
+        raise ValueError(f"Enter values for {kind}, separated by commas.")
+    if kind == "LoRA strength" and not (lora_name or "").strip():
+        raise ValueError("Choose which LoRA the strength applies to.")
+    try:
+        if kind in ("LoRA strength", "CFG"):
+            values = [float(v) for v in values]
+        elif kind in ("Steps", "Seed"):
+            values = [int(v) for v in values]
+    except ValueError:
+        raise ValueError(f"{kind} needs numbers, separated by commas.")
+    prefix = lora_name.strip() if kind == "LoRA strength" else kind
+    return [(f"{prefix} {v}", v) for v in values]
+
+
+def apply_axis(kind, value, lora_name, cell):
+    if kind == "LoRA strength":
+        name = parse_loras(lora_name)[0][0]
+        loras = dict(cell["loras"])
+        loras[name] = value
+        cell["loras"] = list(loras.items())
+    elif kind == "Seed":
+        cell["seed"] = value
+    elif kind != "(none)":
+        field = {"CFG": "cfg", "Steps": "steps", "Sampler": "sampler_name"}[kind]
+        cell["overrides"][("98", field)] = value
+
+
+def draw_grid(cells, x_labels, y_labels):
+    """cells: {(row, column): image}. Returns one labelled picture."""
+    width, height = next(iter(cells.values())).size
+    scale = min(1.0, 512 / max(width, height))
+    width, height = max(1, int(width * scale)), max(1, int(height * scale))
+    try:
+        font = ImageFont.load_default(size=18)
+    except TypeError:
+        font = ImageFont.load_default()
+    left = 220 if any(y_labels) else 0
+    top = 34 if any(x_labels) else 0
+    sheet = Image.new("RGB", (left + (width + 6) * len(x_labels), top + (height + 6) * len(y_labels)), "white")
+    draw = ImageDraw.Draw(sheet)
+    for column, label in enumerate(x_labels):
+        draw.text((left + column * (width + 6) + 8, 6), label, fill="black", font=font)
+    for row, label in enumerate(y_labels):
+        draw.text((8, top + row * (height + 6) + 8), label, fill="black", font=font)
+    for (row, column), image in cells.items():
+        sheet.paste(image.convert("RGB").resize((width, height), Image.LANCZOS),
+                    (left + column * (width + 6), top + row * (height + 6)))
+    return sheet
+
+
+def run_grid(
+    prompt, x_kind, x_values, x_lora, y_kind, y_values, y_lora, seed,
+    server_address, workflow_file, prompt_node_id, embedding_string, lora_string, lora_triggers,
+    progress=gr.Progress()
+):
+    def out(status, picture=gr.skip(), path=gr.skip()):
+        return picture, path, status
+
+    if not (prompt or "").strip():
+        yield out("⚠️ Enter a prompt for the grid.")
+        return
+    try:
+        xs = parse_axis(x_kind, x_values, x_lora)
+        ys = parse_axis(y_kind, y_values, y_lora)
+    except ValueError as e:
+        yield out(f"⚠️ {e}")
+        return
+    total = len(xs) * len(ys)
+    if total > MAX_GRID_CELLS:
+        yield out(f"⚠️ That is {total} images. The limit is {MAX_GRID_CELLS}.")
+        return
+
+    base_seed, face_seed = resolve_seed(seed), resolve_seed(-1)
+    final_loras, final_triggers = combine_lora_args(lora_string, lora_triggers)
+    os.makedirs(GRID_DIR, exist_ok=True)
+    grid_path = os.path.join(GRID_DIR, f"grid_{datetime.now():%Y%m%d_%H%M%S}.png")
+    yield out(f"Making {total} images with seed {base_seed}...", None, None)
+
+    cells, number = {}, 0
+    for row, (_, y_value) in enumerate(ys):
+        for column, (_, x_value) in enumerate(xs):
+            cell = {"loras": parse_loras(final_loras), "seed": base_seed, "overrides": {}}
+            apply_axis(x_kind, x_value, x_lora, cell)
+            apply_axis(y_kind, y_value, y_lora, cell)
+            base = detailed = None
+            status = ""
+            # save_mode "None" keeps grid images out of the output folders and history.
+            for preview_base, preview_det, status, _ in run_comfy_generation(
+                prompt, server_address, workflow_file, prompt_node_id,
+                embedding_string, format_loras(cell["loras"]), final_triggers,
+                cell["seed"], face_seed, resize_image=True, save_mode="None",
+                progress_obj=progress, step_prefix=f"[Grid {number + 1}/{total}] ",
+                base_prog=number / total, chunk_prog=1 / total, node_overrides=cell["overrides"]
+            ):
+                base = preview_base if preview_base is not None else base
+                detailed = preview_det if preview_det is not None else detailed
+                yield out(status)
+            number += 1
+            if not str(status).startswith("Success"):
+                yield out(f"⚠️ Stopped at image {number} of {total}: {status}")
+                return
+            cells[(row, column)] = detailed or base
+            sheet = draw_grid(cells, [x[0] for x in xs], [y[0] for y in ys])
+            sheet.save(grid_path)
+            yield out(f"{number} of {total} done.", sheet, grid_path)
+    yield out(f"✅ Grid finished ({total} images, seed {base_seed}). Saved as {grid_path}")
+
+
 def combine_lora_args(lora_string, lora_triggers, extra_lora="", extra_lora_triggers=""):
-    combined_loras = [l.strip() for l in (lora_string or "").split(",") if l.strip()]
-    if extra_lora and extra_lora.strip():
-        for l in extra_lora.split(","):
-            l = l.strip()
-            if l and l not in combined_loras:
-                combined_loras.append(l)
-    final_lora_string = ", ".join(combined_loras)
+    # One entry per LoRA; an extra LoRA with the same name overrides the strength.
+    final_lora_string = format_loras(list(dict(parse_loras(lora_string) + parse_loras(extra_lora)).items()))
 
     combined_triggers = [t.strip() for t in [lora_triggers, extra_lora_triggers] if t and t.strip()]
     final_lora_triggers = ", ".join(combined_triggers)
@@ -2098,11 +2262,11 @@ def build_inpaint_workflow(base_workflow, image_name, mask_name, positive_text, 
     }
     current_model = ["ckpt", 0]
     current_clip = ["clipskip", 0]
-    for idx, lora_file in enumerate(lora_files):
+    for idx, (lora_file, strength) in enumerate(lora_files):
         node_id = f"inp_lora_{idx + 1}"
         wf[node_id] = {
             "class_type": "LoraLoader",
-            "inputs": {"lora_name": lora_file, "strength_model": 1.0, "strength_clip": 1.0,
+            "inputs": {"lora_name": lora_file, "strength_model": strength, "strength_clip": strength,
                        "model": current_model, "clip": current_clip}
         }
         current_model = [node_id, 0]
@@ -2401,9 +2565,7 @@ def inpaint_region_candidates(
         if embedding_string and embedding_string.strip():
             positive += ", " + embedding_string.strip()
         final_lora_string = lora_string
-    lora_files = []
-    for item in [x.strip() for x in (final_lora_string or "").split(",") if x.strip()]:
-        lora_files.append(re.sub(r'\.(safetensors|pt|ckpt)$', '', item, flags=re.IGNORECASE) + ".safetensors")
+    lora_files = [(f"{name}.safetensors", strength) for name, strength in parse_loras(final_lora_string)]
 
     try:
         count = max(1, min(MAX_CANDIDATES, int(count or 1)))
@@ -3168,6 +3330,17 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
             lora_input = gr.Textbox(value="", label="LoRA Filenames (Comma separated)", placeholder="e.g. lora1.safetensors", scale=1)
             lora_triggers_input = gr.Textbox(value="", label="All LoRA Triggers", placeholder="e.g. jirai kei, shirt, red eyes", scale=2)
             embedding_input = gr.Textbox(value="embedding:lazypos,", label="Embeddings", scale=1)
+        with gr.Accordion("🎚️ LoRA Picker", open=False):
+            with gr.Row():
+                lora_refresh_btn = gr.Button("🔄 Refresh LoRA List", scale=1)
+                lora_status = gr.Textbox(show_label=False, interactive=False, scale=3)
+            lora_names, lora_strengths = [], []
+            for row_number in range(LORA_ROWS):
+                with gr.Row():
+                    lora_names.append(gr.Dropdown(choices=[], label=f"LoRA {row_number + 1}", value=None,
+                                                  allow_custom_value=True, interactive=True, scale=3))
+                    lora_strengths.append(gr.Slider(-2, 2, value=1, step=0.05, label="Strength", scale=2))
+            gr.Markdown("The picker fills the LoRA box above as `name:strength`. Clear a name to remove it.")
         negative_input = gr.Textbox(
             label="Negative Prompt (what you don't want)", placeholder="e.g. text, watermark, blurry", lines=2,
             info="Added to the negative prompt in your workflow."
@@ -3287,6 +3460,24 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
             batch_resume_btn = gr.Button("⏯️ Resume Stopped Batch")
             gr.Markdown("Resume continues the last unfinished batch with its original settings. "
                         "Running a new batch replaces it.")
+
+        with gr.Tab("Compare Grid"):
+            gr.Markdown("Make the same prompt with the same seed while changing one or two settings. "
+                        "Grid images are not added to your history or output folders.")
+            grid_prompt = gr.Textbox(label="Prompt", lines=3)
+            with gr.Row():
+                grid_x_kind = gr.Dropdown(GRID_AXES[1:], value="LoRA strength", label="Across: change")
+                grid_x_values = gr.Textbox(label="Values (comma separated)", value="0.4, 0.7, 1.0")
+                grid_x_lora = gr.Dropdown(choices=[], label="LoRA (for LoRA strength)", allow_custom_value=True, interactive=True)
+            with gr.Row():
+                grid_y_kind = gr.Dropdown(GRID_AXES, value="(none)", label="Down: change")
+                grid_y_values = gr.Textbox(label="Values (comma separated)", placeholder="e.g. 4, 5.5, 7")
+                grid_y_lora = gr.Dropdown(choices=[], label="LoRA (for LoRA strength)", allow_custom_value=True, interactive=True)
+            grid_seed = gr.Number(label="Seed (-1 for random, same for every image)", value=-1, precision=0)
+            grid_btn = gr.Button("🔳 Make Grid", variant="primary")
+            grid_status = gr.Textbox(label="Grid Status", interactive=False)
+            grid_image = gr.Image(label="Grid", interactive=False)
+            grid_file = gr.File(label="Download full grid", interactive=False)
 
         with gr.Tab("Inpaint Guide"):
             gr.HTML(inpaint_guide_html())
@@ -3921,11 +4112,32 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
         ]
     )
 
+    # --- LoRA picker ---
+    lora_rows = lora_names + lora_strengths
+    lora_input.change(fn=rows_from_loras, inputs=[lora_input], outputs=lora_rows, queue=False)
+    for widget in lora_names:
+        widget.input(fn=loras_from_rows, inputs=[lora_input] + lora_rows, outputs=[lora_input], queue=False)
+    for widget in lora_strengths:
+        widget.release(fn=loras_from_rows, inputs=[lora_input] + lora_rows, outputs=[lora_input], queue=False)
+    lora_list_outputs = lora_names + [grid_x_lora, grid_y_lora, lora_status]
+    lora_refresh_btn.click(fn=refresh_lora_choices, inputs=[server_addr_input], outputs=lora_list_outputs, queue=False)
+    demo.load(fn=refresh_lora_choices, inputs=[server_addr_input], outputs=lora_list_outputs, queue=False)
+
+    # --- Comparison grid ---
+    grid_event = grid_btn.click(
+        fn=run_grid,
+        inputs=[
+            grid_prompt, grid_x_kind, grid_x_values, grid_x_lora, grid_y_kind, grid_y_values, grid_y_lora, grid_seed,
+            server_addr_input, workflow_file_input, node_id_input, embedding_input, lora_input, lora_triggers_input,
+        ],
+        outputs=[grid_image, grid_file, grid_status]
+    )
+
     stop_btn.click(
         fn=interrupt_comfy,
         inputs=[server_addr_input],
         outputs=[status_output],
-        cancels=[single_event, batch_event, rerun_same_event, rerun_diff_event, rerun_extra_lora_event, inpaint_event, group_rerun_event, resume_event],
+        cancels=[single_event, batch_event, rerun_same_event, rerun_diff_event, rerun_extra_lora_event, inpaint_event, group_rerun_event, resume_event, grid_event],
         queue=False
     )
 
