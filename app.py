@@ -19,6 +19,7 @@ import random
 import gc
 import zipfile
 import time
+from datetime import datetime
 import shutil
 import hashlib
 import math
@@ -109,7 +110,8 @@ def create_and_save_thumbnail(img, prompt, title="", saved_paths=None):
         "title": title or "",
         "prompt": prompt,
         "saved_paths": saved_paths or [],
-        "full_image_path": full_image_path
+        "full_image_path": full_image_path,
+        "created": time.time()
     }
 
 
@@ -138,6 +140,61 @@ def rebuild_missing_thumbnail(item):
     return None
 
 
+# --- HISTORY GROUPS (date/time bars) ---
+def keep_group(new_entry, old_entry):
+    """A re-run, applied candidate or revert stays under the bar it was first generated in."""
+    for key in ("created", "batch_id"):
+        if old_entry.get(key):
+            new_entry[key] = old_entry[key]
+    return new_entry
+
+
+def entry_created(item):
+    """Creation time of an entry. Older entries get it from the thumbnail name or file date."""
+    if item.get("created"):
+        return item["created"]
+    thumb = item.get("thumb_path") or ""
+    match = re.search(r"_(\d{13})\.jpg$", thumb)
+    if match:
+        return int(match.group(1)) / 1000
+    for path in [thumb] + list(item.get("saved_paths") or []):
+        if path and os.path.exists(path):
+            return os.path.getmtime(path)
+    return None
+
+
+def history_group_labels(history_list):
+    """One label per entry. Each batch run is a group; other images are grouped per day."""
+    def group_key(item):
+        if item.get("batch_id"):
+            return item["batch_id"]
+        created = item.get("created")
+        return datetime.fromtimestamp(created).date() if created else None
+
+    labels = []
+    start = 0
+    group_number = 0
+    while start < len(history_list):
+        key = group_key(history_list[start])
+        end = start + 1
+        while end < len(history_list) and group_key(history_list[end]) == key:
+            end += 1
+        group = history_list[start:end]
+        times = [e["created"] for e in group if e.get("created")]
+        text = "Unknown date"
+        if times:
+            first = datetime.fromtimestamp(min(times))
+            text = f"📅 {first:%a} {first.day} {first:%b %Y}"
+            if group[0].get("batch_id"):
+                text += f" · {first:%H:%M} · Batch"
+        text += f" · {len(group)} image{'s' if len(group) != 1 else ''}"
+        # Invisible marker so two neighbouring groups never have identical labels.
+        labels += [text + "\u200b" * (group_number % 2)] * len(group)
+        group_number += 1
+        start = end
+    return labels
+
+
 def format_history_for_gallery(history_list, limit=MAX_HISTORY_VIEW):
     # IMPORTANT: one gallery tile per history entry, always. The gallery's click index is used as an
     # index into history_list, so silently skipping an entry (e.g. missing thumbnail file) would
@@ -146,6 +203,12 @@ def format_history_for_gallery(history_list, limit=MAX_HISTORY_VIEW):
     output = []
     changed = False
     for item in trimmed:
+        if not item.get("created"):
+            created = entry_created(item)
+            if created:
+                item["created"] = created
+                changed = True
+    for item, label in zip(trimmed, history_group_labels(trimmed)):
         path = item.get("thumb_path", "")
         if not (path and os.path.exists(path)):
             rebuilt = rebuild_missing_thumbnail(item)
@@ -155,7 +218,7 @@ def format_history_for_gallery(history_list, limit=MAX_HISTORY_VIEW):
                 changed = True
             else:
                 path = _missing_placeholder_path()
-        output.append((path, ""))
+        output.append((path, label))
     if changed:
         save_history(history_list)
     return output
@@ -767,6 +830,7 @@ def generate_batch(
     current_history = list(history_list)
     latest_results = []
     all_batch_saved_paths = []
+    batch_id = uuid.uuid4().hex
 
     current_ksampler_seed = resolve_seed(ksampler_seed_val)
     current_face_seed = resolve_seed(face_seed_val)
@@ -818,6 +882,7 @@ def generate_batch(
             latest_results.append((best_img, prompt, title))
             new_entry = create_and_save_thumbnail(best_img, prompt, title=title, saved_paths=saved_paths)
             if new_entry:
+                new_entry["batch_id"] = batch_id
                 current_history.insert(0, new_entry)
                 save_history(current_history)
 
@@ -956,7 +1021,7 @@ def rerun_replace_core(
 
         updated_entry = create_and_save_thumbnail(best_img, prompt_to_use, title=title, saved_paths=new_saved_paths or saved_paths)
         if updated_entry:
-            current_history[selected_idx] = updated_entry
+            current_history[selected_idx] = keep_group(updated_entry, entry)
             save_history(current_history)
 
     new_full_path = (new_saved_paths or saved_paths)[-1] if (new_saved_paths or saved_paths) else None
@@ -1309,7 +1374,7 @@ def apply_selected_candidate(cand_idx, batch, history_list):
             chosen_img, batch["prompt"], title=entry.get("title", ""), saved_paths=final_paths
         )
         if updated_entry:
-            current_history[idx] = updated_entry
+            current_history[idx] = keep_group(updated_entry, entry)
             save_history(current_history)
 
     discarded = len(batch["items"]) - 1
@@ -1473,7 +1538,7 @@ def revert_previous_image(selected_idx, history_list):
                 pass
 
         new_thumb = create_and_save_thumbnail(reverted_img, entry.get("prompt", ""), entry.get("title", ""), saved_paths)
-        current_history[selected_idx] = new_thumb
+        current_history[selected_idx] = keep_group(new_thumb, entry)
         save_history(current_history)
         reverted_path = saved_paths[-1] if saved_paths else new_thumb.get("thumb_path")
 
@@ -2016,6 +2081,26 @@ CUSTOM_CSS = """
     font-weight: 600 !important;
 }
 
+/* --- Date/time bars in the history library (the tile caption only carries the label) --- */
+.history-gallery .caption-label {
+    display: none !important;
+}
+.history-gallery .grid-container {
+    grid-template-rows: none !important;
+    grid-auto-rows: max-content !important;
+}
+.history-gallery .history-bar {
+    grid-column: 1 / -1;
+    align-self: end;
+    padding: 6px 10px;
+    border-radius: 6px;
+    border-left: 4px solid var(--color-accent, #3b82f6);
+    background: var(--background-fill-secondary, #1a1a1a);
+    color: var(--body-text-color, #ddd);
+    font-size: 0.85rem;
+    font-weight: 600;
+}
+
 /* --- History library fills the space next to the (taller) inspector --- */
 .history-row {
     align-items: stretch !important;
@@ -2052,6 +2137,34 @@ SHORTCUT_JS = """
             btn.click();
         }
     }
+
+    // ---------- Date/time bars in the history library ----------
+    function drawHistoryBars() {
+        document.querySelectorAll('.history-gallery .grid-container').forEach(function(grid) {
+            let previous = null;
+            const wanted = new Map();
+            grid.querySelectorAll('button.thumbnail-item').forEach(function(tile) {
+                const caption = tile.querySelector('.caption-label');
+                const label = caption ? caption.textContent : '';
+                if (label && label !== previous) wanted.set(tile, label);
+                previous = label;
+            });
+            // Keep bars that are already correct, so the observer doesn't loop.
+            grid.querySelectorAll('.history-bar').forEach(function(bar) {
+                const tile = bar.nextElementSibling;
+                if (tile && wanted.get(tile) === bar.textContent) wanted.delete(tile);
+                else bar.remove();
+            });
+            wanted.forEach(function(label, tile) {
+                const bar = document.createElement('div');
+                bar.className = 'history-bar';
+                bar.textContent = label;
+                grid.insertBefore(bar, tile);
+            });
+        });
+    }
+    new MutationObserver(drawHistoryBars).observe(document.body, { childList: true, subtree: true, characterData: true });
+    drawHistoryBars();
 
     // ---------- Candidate zoom / compare lightbox ----------
     function zoomSrc(id) {
@@ -2336,6 +2449,7 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
             with gr.Row(equal_height=False, elem_classes=["history-row"]):
                 with gr.Column(scale=5, elem_classes=["history-left-col"]):
                     gr.Markdown("**🖼️ Generation Library**")
+                    history_reload_btn = gr.Button("🔃 Reload History", size="sm")
                     history_gallery = gr.Gallery(
                         label="History Browser",
                         value=format_history_for_gallery(INITIAL_HISTORY),
@@ -2710,6 +2824,25 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
                       outputs=selection_reset_outputs, queue=False)
     batch_event.then(fn=clear_selection_after_generation, inputs=None,
                      outputs=selection_reset_outputs, queue=False)
+
+    # --- Reload history from disk, like restarting the app ---
+    def reload_history():
+        history = load_history()
+        return (
+            history,
+            gr.update(value=format_history_for_gallery(history), selected_index=None),
+            None,                   # selected_history_idx
+            None, "", "", "",       # inspector image, file badge, title, prompt
+            None                    # inpaint editor
+        )
+
+    reload_outputs = [history_state, history_gallery] + [
+        selected_history_idx, selected_full_image_view, selected_file_path_view,
+        selected_title_view, selected_prompt_view, inpaint_editor
+    ]
+    history_reload_btn.click(fn=reload_history, inputs=None, outputs=reload_outputs, queue=False)
+    # Also on page load, so a browser refresh doesn't show the history from app start.
+    demo.load(fn=reload_history, inputs=None, outputs=reload_outputs, queue=False)
 
     candidate_outputs = [
         candidates_state, cand_gallery, cand_panel, cand_status,

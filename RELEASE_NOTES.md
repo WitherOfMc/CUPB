@@ -1,24 +1,14 @@
-## CUPB v1.0.0
-
-First release.
+## CUPB v1.1.0
 
 ### New
-- **Replace a word in batch prompts:** swap a word (for example `table` to `chair`) across all prompts before running. Whole-word matching is on by default, with optional case sensitivity.
-- **Windows .exe:** no Python installation needed.
+- **Date and time bars in the history:** each batch run has its own bar with its start time and image count. Other images are grouped per day.
+- **Reload History button:** reloads the history from disk without restarting the app. Refreshing the browser page now does this too.
 
-### Included
-- Single and batch generation through ComfyUI
-- History library with re-run, multiple candidates and revert
-- Region inpainting
-- Batch zip export and image URL list
+### Fixed
+- In v1.0.0, actions that refresh the history library, such as re-running an image, failed with an error. This is fixed by updating Gradio to 3.50.2.
 
-### Privacy
-- Gradio usage statistics are turned off by default.
-- History and generated images are stored on your computer.
+### Note
+- Images generated before this version are grouped per day, because batch runs were not recorded.
 
-### How to run
-1. Download `CUPB.exe` below and put it in its own folder.
-2. Add your ComfyUI workflow, exported in API format, as `workflow_api.json`.
-3. Start ComfyUI, then run `CUPB.exe`.
-
-The exe is not code-signed, so Windows may show a warning on first launch.
+### How to update
+Download the new `CUPB.exe` below and replace the old one in the same folder. Your history and workflow stay where they are.
