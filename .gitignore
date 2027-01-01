@@ -1,0 +1,16 @@
+# Local data: history, prompts, generated images
+history_data/
+upscaled_*.png
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.zip
+batch_urls_*.txt
+# Personal workflow and config
+workflow_api.json
+.env
+# Python
+__pycache__/
+*.pyc
+.venv/
