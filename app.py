@@ -1633,6 +1633,35 @@ def grow_mask(mask, px):
     return blurred.point(lambda v: 255 if v > 10 else 0)
 
 
+def fill_from_surroundings(img, mask):
+    """Replace the masked pixels with a smooth fill taken from around them, so the sampler
+    doesn't see the object that has to be removed."""
+    rgb = np.asarray(img.convert("RGB"), dtype=np.float32)
+    hole = np.asarray(mask.convert("L")) > 10
+    if not hole.any() or hole.all():
+        return img
+    values, known = rgb * (~hole)[..., None], (~hole).astype(np.float32)
+    levels = [(values, known)]
+    # Shrink until every hole has been averaged with known pixels.
+    while max(known.shape) > 1:
+        h, w = known.shape
+        pad = ((0, h % 2), (0, w % 2))
+        v = np.pad(values, pad + ((0, 0),))
+        k = np.pad(known, pad)
+        values = v[0::2, 0::2] + v[1::2, 0::2] + v[0::2, 1::2] + v[1::2, 1::2]
+        known = k[0::2, 0::2] + k[1::2, 0::2] + k[0::2, 1::2] + k[1::2, 1::2]
+        levels.append((values, known))
+    filled = values / np.maximum(known, 1e-6)[..., None]
+    for values, known in reversed(levels[:-1]):
+        h, w = known.shape
+        coarse = Image.fromarray(np.clip(filled, 0, 255).astype("uint8"))
+        coarse = coarse.resize((filled.shape[1] * 2, filled.shape[0] * 2), Image.BILINEAR)
+        filled = np.asarray(coarse, dtype=np.float32)[:h, :w].copy()
+        filled[known > 0] = values[known > 0] / known[known > 0][:, None]
+    out = np.where(hole[..., None], filled, rgb)
+    return Image.fromarray(np.clip(out, 0, 255).astype("uint8"))
+
+
 def upload_image_to_comfy(pil_img, filename, server_address):
     """Upload an image to ComfyUI's input folder and return the name to use in LoadImage."""
     buf = io.BytesIO()
@@ -1662,12 +1691,14 @@ def upload_image_to_comfy(pil_img, filename, server_address):
     return name
 
 
-def build_inpaint_workflow(base_workflow, image_name, mask_name, positive_text, lora_files, seed, denoise):
+def build_inpaint_workflow(base_workflow, image_name, mask_name, positive_text, lora_files, seed, denoise, extra_negative=""):
     """Small core-nodes-only inpaint graph, reusing checkpoint/sampler settings from the main workflow."""
     ckpt_inputs = base_workflow["4"]["inputs"]
     clip_skip = base_workflow.get("19", {}).get("inputs", {}).get("stop_at_clip_layer", -2)
     neg_text = base_workflow.get("7", {}).get("inputs", {}).get("text", "worst quality, low quality")
     ks = base_workflow.get("98", {}).get("inputs", {})
+    if extra_negative:
+        neg_text = f"{extra_negative}, {neg_text if isinstance(neg_text, str) else 'worst quality, low quality'}"
 
     wf = {
         "ckpt": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt_inputs["ckpt_name"]}},
@@ -1710,7 +1741,7 @@ def build_inpaint_workflow(base_workflow, image_name, mask_name, positive_text, 
 
 def run_inpaint_crop(
     base_workflow, image_name, mask_name, positive_text, lora_files, seed, denoise,
-    server_address, step_prefix="", progress_obj=None, base_prog=0.0, chunk_prog=1.0
+    server_address, step_prefix="", progress_obj=None, base_prog=0.0, chunk_prog=1.0, extra_negative=""
 ):
     """Generator yielding (preview_img, status_text, final_crop_or_None)."""
     def set_prog(fraction, text):
@@ -1723,7 +1754,7 @@ def run_inpaint_crop(
 
     ws = websocket.WebSocket()
     try:
-        wf = build_inpaint_workflow(base_workflow, image_name, mask_name, positive_text, lora_files, seed, denoise)
+        wf = build_inpaint_workflow(base_workflow, image_name, mask_name, positive_text, lora_files, seed, denoise, extra_negative)
         print(f"[DEBUG INPAINT] Positive prompt: {positive_text}")
         print(f"[DEBUG INPAINT] LoRAs: {lora_files} | denoise {denoise} | seed {seed}")
         ws.connect(f"ws://{server_address}/ws?clientId={client_id}")
@@ -1814,8 +1845,9 @@ def inpaint_region_candidates(
     denoise, context_px, grow_px, feather_px, use_bbox, count,
     server_address, workflow_file,
     embedding_string, lora_string, lora_triggers, extra_lora, extra_lora_triggers,
-    old_candidates=None, progress=gr.Progress()
+    mode="Redo area", remove_what="", old_candidates=None, progress=gr.Progress()
 ):
+    removing = mode == "Remove something"
     hist_skip = tuple(gr.skip() for _ in range(7))
 
     def warn(msg):
@@ -1859,7 +1891,7 @@ def inpaint_region_candidates(
         sel.paste(255, painted.getbbox())
     else:
         sel = painted
-    grown = grow_mask(sel, int(grow_px or 0))
+    grown = grow_mask(sel, max(16, int(grow_px or 0)) if removing else int(grow_px or 0))
     l, t, r, b = grown.getbbox()
     ctx = int(context_px or 0)
     box = (max(0, l - ctx), max(0, t - ctx), min(W, r + ctx), min(H, b + ctx))
@@ -1872,7 +1904,8 @@ def inpaint_region_candidates(
     print(f"[DEBUG INPAINT] Crop box {box} ({cw}x{ch}) -> sampled at {tw}x{th}")
 
     orig_crop = img.crop(box)
-    crop_img = orig_crop.resize((tw, th), Image.LANCZOS)
+    source_crop = fill_from_surroundings(orig_crop, grown.crop(box)) if removing else orig_crop
+    crop_img = source_crop.resize((tw, th), Image.LANCZOS)
     crop_mask = grown.crop(box).resize((tw, th), Image.BILINEAR).convert("RGB")
     fe = int(feather_px or 0)
     paste_mask = (grown.filter(ImageFilter.GaussianBlur(fe / 2.0)) if fe > 0 else grown).crop(box)
@@ -1889,6 +1922,12 @@ def inpaint_region_candidates(
         positive += ", " + cleaned_triggers
     if embedding_string and embedding_string.strip():
         positive += ", " + embedding_string.strip()
+    if removing:
+        # The image's own prompt would draw the object again, so only describe what belongs there.
+        positive = (region_prompt or "").strip() or "background, scenery"
+        if embedding_string and embedding_string.strip():
+            positive += ", " + embedding_string.strip()
+        final_lora_string = lora_string
     lora_files = []
     for item in [x.strip() for x in (final_lora_string or "").split(",") if x.strip()]:
         lora_files.append(re.sub(r'\.(safetensors|pt|ckpt)$', '', item, flags=re.IGNORECASE) + ".safetensors")
@@ -1941,7 +1980,8 @@ def inpaint_region_candidates(
         for preview, status, res in run_inpaint_crop(
             base_workflow, image_name, mask_name, positive, lora_files, seed, float(denoise),
             server_address, step_prefix=prefix, progress_obj=progress,
-            base_prog=k / count, chunk_prog=1.0 / count
+            base_prog=k / count, chunk_prog=1.0 / count,
+            extra_negative=(remove_what or "").strip() if removing else ""
         ):
             last_status = status
             if res is not None:
@@ -1993,7 +2033,125 @@ def inpaint_region_candidates(
 
 
 # --- RE-RUN A WHOLE DAY OR BATCH ---
+def review_outputs(batch, history):
+    """Candidate panel values for one waiting batch."""
+    idx = locate_history_index(history, batch)
+    current = resolve_entry_image_path(history[idx]) if idx is not None else None
+    title = history[idx].get("title", "") if idx is not None else ""
+    head = f"**{batch['label']}** {title} · "
+    return (batch, candidate_gallery_value(batch), gr.update(visible=True),
+            head + candidate_status_md(len(batch["items"]), batch["total"], finished=True,
+                                       failed=batch["total"] - len(batch["items"])),
+            current, None, None, CANDIDATE_PICK_HINT)
+
+
+def load_next_review(batch, queue, history):
+    """After a decision (or Stop), show the next image that is waiting to be compared."""
+    queue = list(queue or [])
+    if batch is None:
+        while queue:
+            nxt = queue.pop(0)
+            if locate_history_index(history, nxt) is not None:
+                return review_outputs(nxt, history) + (queue,)
+            discard_candidate_batch(nxt)
+    return candidate_skip() + (gr.skip(),)
+
+
+def discard_review_queue(batch, queue):
+    for waiting in [batch] + list(queue or []):
+        discard_candidate_batch(waiting)
+    return ("🛡️ Discarded all waiting versions. Your images are unchanged.", []) + candidate_reset_updates()
+
+
 def rerun_group(
+    group_label, confirmed, versions, old_candidates, old_queue,
+    server_address, workflow_file, prompt_node_id,
+    embedding_string, lora_string, lora_triggers,
+    resize_checkbox, save_mode_radio,
+    progress=gr.Progress()
+):
+    versions = max(1, int(versions or 1))
+    extra_skip = (gr.skip(),) * (1 + CANDIDATE_UI_OUTPUT_COUNT)  # review queue + candidate panel
+    settings = (server_address, workflow_file, prompt_node_id, embedding_string,
+                lora_string, lora_triggers, resize_checkbox, save_mode_radio)
+    if versions == 1:
+        for values in rerun_group_replace(group_label, confirmed, *settings, progress=progress):
+            yield values + extra_skip
+        return
+
+    history = load_history()
+    entries = history_groups(history).get(group_label)
+    head = (gr.skip(),) * 2
+    rest = (gr.skip(),) * 7  # selection, inspector, editor
+    if not entries or not confirmed:
+        msg = (f"⚠️ Tick the confirmation box to generate {len(entries) * versions} images."
+               if entries else "⚠️ Choose a day or batch first.")
+        yield head + (msg, gr.skip(), gr.skip()) + rest + extra_skip
+        return
+
+    for waiting in [old_candidates] + list(old_queue or []):
+        discard_candidate_batch(waiting)
+    yield (head + ("Starting...", history, gr.skip()) + rest[:-1] + (False, []) + candidate_reset_updates())
+
+    final_lora_string, final_lora_triggers = combine_lora_args(lora_string, lora_triggers)
+    total = len(entries)
+    queue = []
+    problem = ""
+    for i, entry in enumerate(entries):
+        saved_paths = list(entry.get("saved_paths") or [])
+        n_paths = len(saved_paths) or (2 if save_mode_radio == "Save Both" else 1)
+        cand_dir = os.path.join(CANDIDATES_DIR, f"{int(time.time())}_{uuid.uuid4().hex[:6]}")
+        os.makedirs(cand_dir, exist_ok=True)
+        batch = {
+            "dir": cand_dir, "history_idx": None, "entry_thumb": entry.get("thumb_path"),
+            "entry_paths": saved_paths, "prompt": entry.get("prompt", ""), "total": versions,
+            "items": [], "label": f"Image {i + 1} of {total}",
+        }
+        status = ""
+        for k in range(versions):
+            ks_seed, face_seed = resolve_seed(-1), resolve_seed(-1)
+            paths = [os.path.join(cand_dir, f"cand_{k + 1:02d}_{n + 1}.png") for n in range(n_paths)]
+            base = det = None
+            for preview_base, preview_det, status, _ in run_comfy_generation(
+                entry.get("prompt", ""), server_address, workflow_file, prompt_node_id,
+                embedding_string, final_lora_string, final_lora_triggers, ks_seed, face_seed,
+                resize_image=resize_checkbox, save_mode=save_mode_radio, progress_obj=progress,
+                step_prefix=f"[Image {i + 1}/{total}, version {k + 1}/{versions}] ",
+                base_prog=(i * versions + k) / (total * versions), chunk_prog=1 / (total * versions),
+                direct_filepaths=paths
+            ):
+                base = preview_base if preview_base is not None else base
+                det = preview_det if preview_det is not None else det
+                yield (base, det, status, gr.skip(), gr.skip()) + rest + extra_skip
+            if str(status).startswith("Success") and any(os.path.exists(p) for p in paths):
+                thumb = save_candidate_thumbnail(det or base, cand_dir, k + 1)
+                batch["items"].append({"index": k + 1, "paths": paths, "thumb": thumb,
+                                       "ks_seed": ks_seed, "face_seed": face_seed})
+            else:
+                problem = status
+                if str(status).startswith("Error"):
+                    break
+        if batch["items"]:
+            queue.append(batch)
+            # Stored after every image, so Stop keeps the versions that are already finished.
+            yield head + (gr.skip(),) * 3 + rest + (list(queue),) + candidate_skip()
+        else:
+            discard_candidate_batch(batch)
+        if str(problem).startswith("Error"):
+            break
+
+    gc.collect()
+    if not queue:
+        yield head + (f"⚠️ No versions were produced. {problem}", gr.skip(), gr.skip()) + rest + extra_skip
+        return
+    message = f"🎲 Versions ready for {len(queue)} of {total} images. Compare and choose below."
+    if len(queue) < total:
+        message += f" The rest are unchanged. {problem}"
+    first, remaining = queue[0], queue[1:]
+    yield head + (message, gr.skip(), gr.skip()) + rest + (remaining,) + review_outputs(first, history)
+
+
+def rerun_group_replace(
     group_label, confirmed,
     server_address, workflow_file, prompt_node_id,
     embedding_string, lora_string, lora_triggers,
@@ -2318,29 +2476,6 @@ SHORTCUT_JS = """
     new MutationObserver(drawHistoryBars).observe(document.body, { childList: true, subtree: true, characterData: true });
     drawHistoryBars();
 
-    // ---------- Inpaint editor: redraw an image that was loaded while the editor was hidden ----------
-    const watched = new WeakSet();
-    const onShown = new IntersectionObserver(function(entries) {
-        entries.forEach(function(entry) {
-            if (!entry.isIntersecting) return;
-            setTimeout(function() {
-                // The 'drawing' canvas holds the picture. Blank means it never got drawn.
-                const canvas = entry.target.querySelector('canvas[key="drawing"]') ||
-                               entry.target.querySelectorAll('canvas')[2];
-                if (!canvas || !canvas.width || !canvas.height) return;
-                const pixel = canvas.getContext('2d').getImageData(canvas.width >> 1, canvas.height >> 1, 1, 1).data;
-                if (pixel[3] === 0) triggerBtn('inpaint_load_btn_id');
-            }, 600);
-        });
-    });
-    function watchInpaintEditor() {
-        document.querySelectorAll('.inpaint-editor').forEach(function(el) {
-            if (!watched.has(el)) { watched.add(el); onShown.observe(el); }
-        });
-    }
-    new MutationObserver(watchInpaintEditor).observe(document.body, { childList: true, subtree: true });
-    watchInpaintEditor();
-
     // ---------- Candidate zoom / compare lightbox ----------
     function zoomSrc(id) {
         const img = document.querySelector('#' + id + ' img');
@@ -2539,6 +2674,7 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
     selected_history_idx = gr.State(None)
     batch_saved_paths_state = gr.State([])
     candidates_state = gr.State(None)
+    review_queue_state = gr.State([])
     cand_selected_idx = gr.State(None)
 
     with gr.Accordion("⚙️ Settings & Adjustments (Click to expand)", open=False):
@@ -2634,6 +2770,10 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
                             group_whole_word = gr.Checkbox(label="Whole Words Only", value=True)
                             group_case = gr.Checkbox(label="Case Sensitive", value=False)
                         group_replace_btn = gr.Button("🔄 Replace in These Prompts", variant="secondary")
+                        group_versions = gr.Slider(
+                            1, 10, value=1, step=1, label="Versions per image",
+                            info="1 = replace right away. 2+ = compare with the current image and choose, one image at a time."
+                        )
                         group_confirm = gr.Checkbox(label="Yes, re-run every image in this day / batch", value=False)
                         group_rerun_btn = gr.Button("🔁 Re-run Whole Day / Batch", variant="primary")
                         group_status = gr.Textbox(label="Status", interactive=False, lines=2)
@@ -2737,11 +2877,12 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
                         revert_btn = gr.Button("↩️ Revert", variant="stop")
 
                     # --- REGION INPAINT ---
-                    with gr.Accordion("🖌️ Inpaint a Region (redo only part of the image)", open=False):
+                    with gr.Column():
                         gr.Markdown(
+                            "### 🖌️ Inpaint a Region\n"
                             "Paint over the part you want redone (e.g. the hands). A rough scribble is fine — "
                             "with *box mode* on it's turned into a rectangle around everything you painted. "
-                            "Only that area is regenerated and blended back in. Uses the **Candidates** slider above, "
+                            "Only that area is regenerated and blended back in. "
                             "and you always review the result before your image is replaced. "
                             "Extra LoRA fields above (e.g. a hands LoRA) are applied too."
                         )
@@ -2750,7 +2891,18 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
                             source="upload", tool="sketch", type="pil", interactive=True,
                             height=950, elem_classes=["inpaint-editor"]
                         )
-                        inpaint_load_btn = gr.Button("📥 Reload Selected Image (clears painting)", size="sm", elem_id="inpaint_load_btn_id")
+                        inpaint_load_btn = gr.Button("📥 Reload Selected Image (clears painting)", size="sm")
+                        inpaint_mode = gr.Radio(
+                            ["Redo area", "Remove something"], value="Redo area", label="What to do"
+                        )
+                        inpaint_remove_what = gr.Textbox(
+                            label="What are you removing? (optional, helps keep it away)",
+                            placeholder="e.g. chair", lines=1, visible=False
+                        )
+                        inpaint_count = gr.Slider(
+                            1, MAX_CANDIDATES, value=2, step=1, label="How many versions to generate",
+                            info="Compare them with your current image in the panel below, then choose."
+                        )
                         inpaint_prompt = gr.Textbox(
                             label="Region prompt (optional)",
                             placeholder="e.g. detailed hands, five fingers, holding a cup — leave blank to use the prompt above",
@@ -2770,6 +2922,23 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
                             inpaint_feather = gr.Slider(0, 64, value=12, step=2, label="Edge blend (px)")
                         inpaint_use_bbox = gr.Checkbox(label="Box mode (fill the rectangle around what I painted)", value=True)
                         inpaint_btn = gr.Button("🖌️ Inpaint Painted Area", variant="primary")
+
+                        def change_inpaint_mode(mode):
+                            removing = mode == "Remove something"
+                            return (
+                                gr.update(visible=removing),
+                                gr.update(value=0.85 if removing else 0.55),
+                                gr.update(
+                                    label="What should be there instead? (optional)" if removing else "Region prompt (optional)",
+                                    placeholder="e.g. wooden floor, plain wall" if removing else
+                                    "e.g. detailed hands, five fingers, holding a cup — leave blank to use the prompt above",
+                                ),
+                            )
+
+                        inpaint_mode.change(
+                            fn=change_inpaint_mode, inputs=[inpaint_mode],
+                            outputs=[inpaint_remove_what, inpaint_denoise, inpaint_prompt], queue=False
+                        )
 
             history_gallery.select(
                 fn=on_history_selected,
@@ -2819,7 +2988,8 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
                 with gr.Row(elem_classes=["candidate-actions"]):
                     cand_zoom_btn = gr.Button("🔍 Zoom Up Close (side by side)", variant="secondary", scale=1)
                     cand_use_btn = gr.Button("✅ Use Selected Candidate", variant="primary", scale=2)
-                    cand_keep_btn = gr.Button("🛡️ Keep Existing (Discard All)", variant="secondary", scale=1)
+                    cand_keep_btn = gr.Button("🛡️ Keep Existing", variant="secondary", scale=1)
+                    cand_discard_all_btn = gr.Button("✖️ Discard All Waiting", variant="stop", scale=1)
 
     # --- ILLUSTRIOUS PROMPT HELPER COMPONENT ---
     with gr.Accordion("💡 Illustrious Prompt Helper", open=False, visible=True) as prompt_helper_accordion:
@@ -3053,7 +3223,7 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
     group_rerun_event = group_rerun_btn.click(
         fn=rerun_group,
         inputs=[
-            group_dropdown, group_confirm,
+            group_dropdown, group_confirm, group_versions, candidates_state, review_queue_state,
             server_addr_input, workflow_file_input, node_id_input,
             embedding_input, lora_input, lora_triggers_input,
             resize_checkbox, save_mode_radio,
@@ -3061,7 +3231,9 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
         outputs=[
             image_base_out, image_detailed_out, status_output, history_state, history_gallery,
             selected_history_idx, selected_full_image_view, selected_file_path_view,
-            selected_title_view, selected_prompt_view, inpaint_editor, group_confirm
+            selected_title_view, selected_prompt_view, inpaint_editor, group_confirm, review_queue_state,
+            candidates_state, cand_gallery, cand_panel, cand_status,
+            cand_existing_image, cand_preview_image, cand_selected_idx, cand_pick_info
         ]
     )
 
@@ -3137,11 +3309,19 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
         queue=False
     )
 
-    cand_use_btn.click(
+    next_review = dict(
+        fn=load_next_review,
+        inputs=[candidates_state, review_queue_state, history_state],
+        outputs=candidate_outputs + [review_queue_state],
+    )
+
+    use_event = cand_use_btn.click(
         fn=apply_selected_candidate,
         inputs=[cand_selected_idx, candidates_state, history_state],
         outputs=rerun_outputs
-    ).then(
+    )
+    use_event.then(**next_review)
+    use_event.then(
         # Refresh the inpaint editor so the next region edit starts from the updated image.
         fn=load_editor_from_state,
         inputs=[selected_history_idx, history_state],
@@ -3154,10 +3334,11 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
         inputs=[
             selected_history_idx, history_state, inpaint_editor, inpaint_prompt, selected_prompt_view,
             inpaint_denoise, inpaint_context, inpaint_grow, inpaint_feather, inpaint_use_bbox,
-            cand_count_slider,
+            inpaint_count,
             server_addr_input, workflow_file_input,
             embedding_input, lora_input, lora_triggers_input,
             inspector_extra_lora, inspector_extra_triggers,
+            inpaint_mode, inpaint_remove_what,
             candidates_state
         ],
         outputs=rerun_outputs
@@ -3179,6 +3360,13 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
         inputs=[candidates_state],
         outputs=[status_output] + candidate_outputs,
         queue=False
+    ).then(**next_review)
+
+    cand_discard_all_btn.click(
+        fn=discard_review_queue,
+        inputs=[candidates_state, review_queue_state],
+        outputs=[status_output, review_queue_state] + candidate_outputs,
+        queue=False
     )
 
     revert_btn.click(
@@ -3198,6 +3386,9 @@ with gr.Blocks(theme=gr.themes.Soft(), css=CUSTOM_CSS) as demo:
         cancels=[single_event, batch_event, rerun_same_event, rerun_diff_event, rerun_extra_lora_event, inpaint_event, group_rerun_event],
         queue=False
     )
+
+    # Stopping a group re-run still shows the versions that were finished.
+    stop_btn.click(**next_review)
 
     # Attach shortcuts properly on Gradio 3.x UI initialization
     demo.load(_js=SHORTCUT_JS)
